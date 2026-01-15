@@ -1,0 +1,139 @@
+# Silver Layer Validation Rules
+# These rules focus on data quality, uniqueness, and referential integrity
+
+name: silver_rules
+layer: silver
+
+rules:
+  # Completeness Rules
+  - id: SLV-CMP-001
+    name: Required Field Non-Null
+    description: Critical fields must not be null
+    category: completeness
+    severity: critical
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {column} IS NULL
+      LIMIT 100
+    parameters:
+      column: id
+    enabled: true
+    tags: [completeness, critical]
+
+  - id: SLV-CMP-003
+    name: Completeness Percentage
+    description: Column should have >= X% non-null values
+    category: completeness
+    severity: high
+    sql_template: |
+      SELECT 
+        ROUND(COUNTIF({column} IS NOT NULL) * 100.0 / COUNT(*), 2) as pct
+      FROM `{project}.{dataset}.{table}`
+    parameters:
+      column: email
+    threshold: 95.0
+    threshold_operator: ">="
+    enabled: true
+    tags: [completeness]
+
+  # Uniqueness Rules
+  - id: SLV-UNQ-001
+    name: Primary Key Uniqueness
+    description: Primary key columns must be unique
+    category: uniqueness
+    severity: critical
+    sql_template: |
+      SELECT {pk_column}, COUNT(*) as cnt
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {pk_column}
+      HAVING COUNT(*) > 1
+      LIMIT 100
+    parameters:
+      pk_column: id
+    depends_on: [SLV-CMP-001]
+    enabled: true
+    tags: [uniqueness, critical]
+
+  # Format Rules
+  - id: SLV-FMT-001
+    name: Date Format Validation
+    description: Dates must be valid and in expected format
+    category: format
+    severity: critical
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE SAFE_CAST({date_column} AS DATE) IS NULL
+        AND {date_column} IS NOT NULL
+      LIMIT 100
+    parameters:
+      date_column: created_date
+    enabled: true
+    tags: [format, date]
+
+  - id: SLV-FMT-004
+    name: Email Format Validation
+    description: Email fields match valid email pattern
+    category: format
+    severity: medium
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {email_column} IS NOT NULL
+        AND NOT REGEXP_CONTAINS({email_column}, r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
+      LIMIT 100
+    parameters:
+      email_column: email
+    enabled: true
+    tags: [format, email]
+
+  # Range Rules
+  - id: SLV-RNG-001
+    name: Numeric Range Check
+    description: Values within min/max boundaries
+    category: range
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {column} < {min_value} OR {column} > {max_value}
+      LIMIT 100
+    parameters:
+      column: amount
+      min_value: 0
+      max_value: 1000000
+    enabled: true
+    tags: [range, boundary]
+
+  - id: SLV-RNG-005
+    name: Negative Value Check
+    description: Fields that should be positive contain no negatives
+    category: range
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {column} < 0
+      LIMIT 100
+    parameters:
+      column: quantity
+    enabled: true
+    tags: [range, positive]
+
+  # Consistency Rules
+  - id: SLV-CON-001
+    name: Start/End Date Logic
+    description: Start date must be before end date
+    category: consistency
+    severity: critical
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {start_date} > {end_date}
+      LIMIT 100
+    parameters:
+      start_date: start_date
+      end_date: end_date
+    enabled: true
+    tags: [consistency, temporal]

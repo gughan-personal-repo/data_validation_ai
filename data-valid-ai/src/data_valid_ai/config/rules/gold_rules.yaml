@@ -1,0 +1,156 @@
+# Gold Layer Validation Rules
+# These rules focus on business logic, aggregation accuracy, and reporting readiness
+
+name: gold_rules
+layer: gold
+
+rules:
+  # Aggregation Accuracy Rules
+  - id: GLD-AGG-001
+    name: Sum Reconciliation
+    description: Sum of metric matches expected total from silver layer
+    category: aggregation
+    severity: critical
+    sql_template: |
+      WITH gold_sum AS (
+        SELECT SUM({metric_column}) as total
+        FROM `{project}.{dataset}.{table}`
+      ),
+      silver_sum AS (
+        SELECT SUM({metric_column}) as total
+        FROM `{project}.{silver_dataset}.{silver_table}`
+      )
+      SELECT 
+        gold_sum.total as gold_total,
+        silver_sum.total as silver_total,
+        ABS(gold_sum.total - silver_sum.total) as difference
+      FROM gold_sum, silver_sum
+      WHERE ABS(gold_sum.total - silver_sum.total) > {tolerance}
+    parameters:
+      metric_column: amount
+      silver_dataset: silver
+      silver_table: transactions
+      tolerance: 0.01
+    enabled: true
+    tags: [aggregation, reconciliation]
+
+  - id: GLD-AGG-002
+    name: Count Reconciliation
+    description: Row counts align with silver layer (with expected reduction)
+    category: aggregation
+    severity: high
+    sql_template: |
+      SELECT 
+        (SELECT COUNT(*) FROM `{project}.{dataset}.{table}`) as gold_count,
+        (SELECT COUNT(*) FROM `{project}.{silver_dataset}.{silver_table}`) as silver_count
+    parameters:
+      silver_dataset: silver
+      silver_table: transactions
+    enabled: true
+    tags: [aggregation, counts]
+
+  # Business Rule Compliance
+  - id: GLD-BIZ-001
+    name: Positive Revenue Check
+    description: Revenue metrics must be non-negative
+    category: business_rule
+    severity: critical
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {revenue_column} < 0
+      LIMIT 100
+    parameters:
+      revenue_column: total_revenue
+    enabled: true
+    tags: [business, revenue]
+
+  - id: GLD-BIZ-002
+    name: Complete Time Periods
+    description: All expected time periods are represented
+    category: business_rule
+    severity: high
+    sql_template: |
+      SELECT DISTINCT {date_column}
+      FROM `{project}.{dataset}.{table}`
+      WHERE {date_column} BETWEEN '{start_date}' AND '{end_date}'
+      ORDER BY {date_column}
+    parameters:
+      date_column: report_date
+      start_date: "2024-01-01"
+      end_date: "2024-12-31"
+    enabled: true
+    tags: [business, completeness]
+
+  - id: GLD-BIZ-003
+    name: KPI Threshold Check
+    description: Key metrics are within expected business ranges
+    category: business_rule
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {metric_column} < {min_threshold} 
+         OR {metric_column} > {max_threshold}
+      LIMIT 100
+    parameters:
+      metric_column: conversion_rate
+      min_threshold: 0
+      max_threshold: 100
+    enabled: true
+    tags: [business, kpi]
+
+  # Referential Integrity (for dimensions)
+  - id: GLD-REF-001
+    name: Dimension Key Validity
+    description: All foreign keys reference valid dimension records
+    category: referential
+    severity: critical
+    sql_template: |
+      SELECT f.*
+      FROM `{project}.{dataset}.{table}` f
+      LEFT JOIN `{project}.{dimension_dataset}.{dimension_table}` d
+        ON f.{fk_column} = d.{pk_column}
+      WHERE d.{pk_column} IS NULL
+        AND f.{fk_column} IS NOT NULL
+      LIMIT 100
+    parameters:
+      fk_column: customer_id
+      dimension_dataset: gold
+      dimension_table: dim_customers
+      pk_column: customer_id
+    enabled: true
+    tags: [referential, dimensions]
+
+  # Reporting Readiness
+  - id: GLD-RPT-001
+    name: No Null in Report Columns
+    description: Columns used in reports must not be null
+    category: reporting
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {column} IS NULL
+      LIMIT 100
+    parameters:
+      column: report_metric
+    enabled: true
+    tags: [reporting, nulls]
+
+  - id: GLD-RPT-002
+    name: Data Freshness for Reporting
+    description: Data is fresh enough for reporting purposes
+    category: reporting
+    severity: critical
+    sql_template: |
+      SELECT 
+        MAX({date_column}) as latest_date,
+        DATE_DIFF(CURRENT_DATE(), MAX({date_column}), DAY) as days_stale
+      FROM `{project}.{dataset}.{table}`
+    parameters:
+      date_column: report_date
+    threshold: 2
+    threshold_operator: "<="
+    enabled: true
+    tags: [reporting, freshness]

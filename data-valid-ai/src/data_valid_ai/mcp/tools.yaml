@@ -1,0 +1,197 @@
+# MCP Toolbox for Databases - BigQuery Configuration
+# This file defines the tools available to the validation framework via MCP.
+#
+# The framework uses MCP for most BigQuery operations (schema, partitions, quality checks)
+# but keeps direct SDK for dry-run (cost estimation) since MCP doesn't support it.
+
+sources:
+  bigquery:
+    kind: bigquery
+    project: ${GOOGLE_CLOUD_PROJECT}
+    # Read-only for safety - validation should never modify data
+    writeMode: blocked
+
+tools:
+  # Schema introspection tools
+  get-table-schema:
+    source: bigquery
+    description: "Get column names, types, and modes for a table"
+    statement: |
+      SELECT
+        column_name,
+        data_type,
+        is_nullable,
+        is_partitioning_column,
+        clustering_ordinal_position,
+        description
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS`
+      WHERE table_name = @table_name
+      ORDER BY ordinal_position
+    parameters:
+      - name: project
+        type: string
+        description: "GCP project ID"
+      - name: dataset
+        type: string
+        description: "BigQuery dataset name"
+      - name: table_name
+        type: string
+        description: "Table name"
+
+  get-table-constraints:
+    source: bigquery
+    description: "Get primary key and foreign key constraints for a table"
+    statement: |
+      SELECT
+        tc.constraint_name,
+        tc.constraint_type,
+        kcu.column_name,
+        kcu.ordinal_position
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS` tc
+      JOIN `{project}.{dataset}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE` kcu
+        ON tc.constraint_name = kcu.constraint_name
+      WHERE tc.table_name = @table_name
+      ORDER BY tc.constraint_name, kcu.ordinal_position
+    parameters:
+      - name: project
+        type: string
+      - name: dataset
+        type: string
+      - name: table_name
+        type: string
+
+  get-foreign-key-references:
+    source: bigquery
+    description: "Get foreign key references (which tables/columns this table references)"
+    statement: |
+      SELECT
+        tc.constraint_name,
+        kcu.column_name AS fk_column,
+        ccu.table_name AS referenced_table,
+        ccu.column_name AS referenced_column
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS` tc
+      JOIN `{project}.{dataset}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE` kcu
+        ON tc.constraint_name = kcu.constraint_name
+      JOIN `{project}.{dataset}.INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE` ccu
+        ON tc.constraint_name = ccu.constraint_name
+      WHERE tc.table_name = @table_name
+        AND tc.constraint_type = 'FOREIGN KEY'
+    parameters:
+      - name: project
+        type: string
+      - name: dataset
+        type: string
+      - name: table_name
+        type: string
+
+  # Partition tools
+  get-partition-config:
+    source: bigquery
+    description: "Get partition configuration for a table"
+    statement: |
+      SELECT
+        column_name,
+        data_type,
+        is_partitioning_column
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS`
+      WHERE table_name = @table_name
+        AND is_partitioning_column = 'YES'
+    parameters:
+      - name: project
+        type: string
+      - name: dataset
+        type: string
+      - name: table_name
+        type: string
+
+  get-partition-stats:
+    source: bigquery
+    description: "Get partition statistics including size and row counts"
+    statement: |
+      SELECT
+        partition_id,
+        total_rows,
+        total_logical_bytes,
+        total_billable_bytes,
+        last_modified_time,
+        storage_tier
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.PARTITIONS`
+      WHERE table_name = @table_name
+        AND partition_id != '__NULL__'
+      ORDER BY partition_id
+    parameters:
+      - name: project
+        type: string
+      - name: dataset
+        type: string
+      - name: table_name
+        type: string
+
+  # Table metadata tools
+  get-table-storage:
+    source: bigquery
+    description: "Get table storage statistics"
+    statement: |
+      SELECT
+        total_rows,
+        total_logical_bytes,
+        total_billable_bytes,
+        active_logical_bytes,
+        long_term_logical_bytes
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.TABLE_STORAGE`
+      WHERE table_name = @table_name
+    parameters:
+      - name: project
+        type: string
+      - name: dataset
+        type: string
+      - name: table_name
+        type: string
+
+  # Quality check tools (generic SQL execution for validation rules)
+  execute-validation-query:
+    source: bigquery
+    description: "Execute a validation SQL query and return results"
+    statement: |
+      {validation_sql}
+    parameters:
+      - name: validation_sql
+        type: string
+        description: "The validation SQL to execute"
+
+  # Reconciliation tools
+  get-row-count:
+    source: bigquery
+    description: "Get row count for a table"
+    statement: |
+      SELECT COUNT(*) as row_count
+      FROM `{project}.{dataset}.{table_name}`
+    parameters:
+      - name: project
+        type: string
+      - name: dataset
+        type: string
+      - name: table_name
+        type: string
+
+  get-column-stats:
+    source: bigquery
+    description: "Get basic statistics for a numeric column"
+    statement: |
+      SELECT
+        COUNT(*) as total_count,
+        COUNT({column_name}) as non_null_count,
+        COUNTIF({column_name} IS NULL) as null_count,
+        MIN({column_name}) as min_value,
+        MAX({column_name}) as max_value,
+        AVG({column_name}) as avg_value
+      FROM `{project}.{dataset}.{table_name}`
+    parameters:
+      - name: project
+        type: string
+      - name: dataset
+        type: string
+      - name: table_name
+        type: string
+      - name: column_name
+        type: string

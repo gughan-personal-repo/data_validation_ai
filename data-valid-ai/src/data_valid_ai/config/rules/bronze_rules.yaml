@@ -1,0 +1,129 @@
+# Bronze Layer Validation Rules
+# These rules focus on schema consistency, data types, and basic ingestion checks
+
+name: bronze_rules
+layer: bronze
+
+rules:
+  # Schema Validation Rules
+  - id: BRZ-SCH-001
+    name: Required Columns Present
+    description: All required columns must exist in the table
+    category: schema
+    severity: critical
+    sql_template: |
+      SELECT column_name
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS`
+      WHERE table_name = '{table}'
+    parameters: {}
+    enabled: true
+    tags: [schema, structure]
+
+  - id: BRZ-SCH-002
+    name: Data Type Consistency
+    description: Columns have expected data types
+    category: schema
+    severity: high
+    sql_template: |
+      SELECT column_name, data_type
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS`
+      WHERE table_name = '{table}'
+      AND data_type != '{expected_type}'
+    parameters:
+      expected_type: STRING
+    enabled: true
+    tags: [schema, types]
+
+  # Ingestion Quality Rules
+  - id: BRZ-ING-001
+    name: Record Count Non-Zero
+    description: Table should have at least one record
+    category: ingestion
+    severity: critical
+    sql_template: |
+      SELECT COUNT(*) as cnt
+      FROM `{project}.{dataset}.{table}`
+    threshold: 1
+    threshold_operator: ">="
+    enabled: true
+    tags: [ingestion, count]
+
+  - id: BRZ-ING-002
+    name: Recent Data Check
+    description: Table has data updated within expected window
+    category: ingestion
+    severity: high
+    sql_template: |
+      SELECT MAX({timestamp_column}) as latest
+      FROM `{project}.{dataset}.{table}`
+    parameters:
+      timestamp_column: _ingestion_timestamp
+    enabled: true
+    tags: [ingestion, freshness]
+
+  # Data Type Rules
+  - id: BRZ-TYP-001
+    name: String Length Check
+    description: String fields are within expected length
+    category: data_type
+    severity: medium
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE LENGTH({column}) > {max_length}
+      LIMIT 100
+    parameters:
+      column: id
+      max_length: 50
+    enabled: true
+    tags: [type, string]
+
+  - id: BRZ-TYP-002
+    name: Numeric Overflow Check
+    description: Numeric values don't overflow expected precision
+    category: data_type
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {column} IS NOT NULL
+      AND SAFE_CAST({column} AS INT64) IS NULL
+      LIMIT 100
+    parameters:
+      column: quantity
+    enabled: true
+    tags: [type, numeric]
+
+  # Deduplication Check
+  - id: BRZ-DUP-001
+    name: Raw Duplicate Detection
+    description: Detect duplicate source records before processing
+    category: duplicates
+    severity: medium
+    sql_template: |
+      SELECT {key_columns}, COUNT(*) as cnt
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {key_columns}
+      HAVING COUNT(*) > 1
+      LIMIT 100
+    parameters:
+      key_columns: source_id
+    enabled: true
+    tags: [duplicates, ingestion]
+
+  # Null Handling
+  - id: BRZ-NUL-001
+    name: Essential Field Null Check
+    description: Essential ingestion fields are not null
+    category: nulls
+    severity: critical
+    sql_template: |
+      SELECT COUNT(*) as null_count
+      FROM `{project}.{dataset}.{table}`
+      WHERE {column} IS NULL
+    parameters:
+      column: source_id
+    threshold: 0
+    threshold_operator: "<="
+    enabled: true
+    tags: [nulls, critical]

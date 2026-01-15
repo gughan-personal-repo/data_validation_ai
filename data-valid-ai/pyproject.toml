@@ -1,0 +1,78 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "data-valid-ai"
+version = "0.1.0"
+description = "AI-powered data validation framework for BigQuery medallion architecture on Vertex AI"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [
+    { name = "Data Engineering Team" }
+]
+keywords = ["bigquery", "data-validation", "vertex-ai", "agents", "gemini", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+dependencies = [
+    # Google GenAI SDK (Vertex AI)
+    "google-genai>=1.0.0",
+    
+    # BigQuery
+    "google-cloud-bigquery>=3.0.0",
+    
+    # Core
+    "pydantic>=2.0.0",
+    "pyyaml>=6.0.0",
+    "click>=8.0.0",
+    "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+    "pytest-cov>=4.0.0",
+    "pytest-mock>=3.0.0",
+    "ruff>=0.1.0",
+    "mypy>=1.0.0",
+]
+mcp = [
+    # MCP Toolbox for Databases client
+    # Install with: pip install data-valid-ai[mcp]
+    "mcp>=0.1.0",
+]
+
+[project.scripts]
+data-valid-ai = "data_valid_ai.cli:main"
+
+[project.urls]
+Documentation = "https://github.com/your-org/data-valid-ai#readme"
+Source = "https://github.com/your-org/data-valid-ai"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/data_valid_ai"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
