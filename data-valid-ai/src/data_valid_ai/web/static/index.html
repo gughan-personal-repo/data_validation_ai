@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Data Validation Dashboard - View and monitor BigQuery validation results">
+    <title>Data Validation Dashboard</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+    <!-- Header -->
+    <header class="header">
+        <div class="header-logo">
+            <div class="logo-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M9 12l2 2 4-4"/>
+                    <circle cx="12" cy="12" r="10"/>
+                </svg>
+            </div>
+            <h1 class="header-title">Data Validation</h1>
+        </div>
+        <div class="header-stats" id="header-stats">
+            <div class="stat-item">
+                <span class="stat-value" id="stat-tables">-</span>
+                <span class="stat-label">Tables</span>
+            </div>
+            <div class="stat-item">
+                <span class="stat-value" id="stat-passed">-</span>
+                <span class="stat-label">Passed</span>
+            </div>
+            <div class="stat-item">
+                <span class="stat-value" id="stat-failed">-</span>
+                <span class="stat-label">Failed</span>
+            </div>
+        </div>
+        <div class="header-actions">
+            <button class="btn-refresh" onclick="refreshData()" title="Refresh data">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M23 4v6h-6M1 20v-6h6"/>
+                    <path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15"/>
+                </svg>
+            </button>
+        </div>
+    </header>
+
+    <!-- Main Layout -->
+    <div class="main-layout">
+        <!-- Left Navigation -->
+        <nav class="sidebar">
+            <div class="sidebar-section">
+                <div class="search-box">
+                    <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <circle cx="11" cy="11" r="8"/>
+                        <path d="M21 21l-4.35-4.35"/>
+                    </svg>
+                    <input type="text" id="table-search" placeholder="Search tables..." onkeyup="filterTables()">
+                </div>
+            </div>
+            
+            <div class="sidebar-section">
+                <h3 class="sidebar-heading">Quick Filters</h3>
+                <ul class="nav-list">
+                    <li class="nav-item active" data-filter="all" onclick="setFilter('all')">
+                        <span class="nav-icon">📊</span>
+                        <span>All Results</span>
+                    </li>
+                    <li class="nav-item" data-filter="failed" onclick="setFilter('failed')">
+                        <span class="nav-icon">❌</span>
+                        <span>Recent Failures</span>
+                    </li>
+                    <li class="nav-item" data-filter="warning" onclick="setFilter('warning')">
+                        <span class="nav-icon">⚠️</span>
+                        <span>Warnings</span>
+                    </li>
+                </ul>
+            </div>
+
+            <div class="sidebar-section tables-section">
+                <h3 class="sidebar-heading">Validated Tables</h3>
+                <ul class="nav-list tables-list" id="tables-list">
+                    <li class="nav-item loading">
+                        <span class="loading-text">Loading tables...</span>
+                    </li>
+                </ul>
+            </div>
+        </nav>
+
+        <!-- Main Content -->
+        <main class="content">
+            <!-- Welcome State -->
+            <div class="welcome-state" id="welcome-state">
+                <div class="welcome-icon">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                        <path d="M9 12l2 2 4-4"/>
+                        <circle cx="12" cy="12" r="10"/>
+                    </svg>
+                </div>
+                <h2>Welcome to the Validation Dashboard</h2>
+                <p>Select a table from the sidebar to view its latest validation results, or use quick filters to see all results.</p>
+            </div>
+
+            <!-- Results View -->
+            <div class="results-view" id="results-view" style="display: none;">
+                <!-- Single Result View -->
+                <div class="result-detail" id="result-detail" style="display: none;">
+                    <div class="result-header">
+                        <div class="result-title">
+                            <h2 id="result-table-name">-</h2>
+                            <span class="layer-badge" id="result-layer">-</span>
+                        </div>
+                        <div class="status-badge" id="result-status">
+                            <span class="status-icon">-</span>
+                            <span class="status-text">-</span>
+                        </div>
+                    </div>
+
+                    <div class="result-cards">
+                        <div class="card stats-card">
+                            <h3 class="card-title">Summary</h3>
+                            <div class="stats-grid">
+                                <div class="stat-box">
+                                    <span class="stat-number" id="result-executed">-</span>
+                                    <span class="stat-desc">Rules Executed</span>
+                                </div>
+                                <div class="stat-box passed">
+                                    <span class="stat-number" id="result-passed">-</span>
+                                    <span class="stat-desc">Passed</span>
+                                </div>
+                                <div class="stat-box failed">
+                                    <span class="stat-number" id="result-failed">-</span>
+                                    <span class="stat-desc">Failed</span>
+                                </div>
+                                <div class="stat-box">
+                                    <span class="stat-number" id="result-rate">-</span>
+                                    <span class="stat-desc">Pass Rate</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="card info-card">
+                            <h3 class="card-title">Details</h3>
+                            <div class="info-list">
+                                <div class="info-row">
+                                    <span class="info-label">Run ID</span>
+                                    <span class="info-value" id="result-run-id">-</span>
+                                </div>
+                                <div class="info-row">
+                                    <span class="info-label">Started At</span>
+                                    <span class="info-value" id="result-started">-</span>
+                                </div>
+                                <div class="info-row">
+                                    <span class="info-label">Duration</span>
+                                    <span class="info-value" id="result-duration">-</span>
+                                </div>
+                                <div class="info-row">
+                                    <span class="info-label">Estimated Cost</span>
+                                    <span class="info-value" id="result-cost">-</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Pass Rate Progress -->
+                    <div class="card progress-card">
+                        <h3 class="card-title">Pass Rate</h3>
+                        <div class="progress-container">
+                            <div class="progress-bar">
+                                <div class="progress-fill" id="progress-fill" style="width: 0%"></div>
+                            </div>
+                            <span class="progress-text" id="progress-text">0%</span>
+                        </div>
+                    </div>
+
+                    <!-- Violations -->
+                    <div class="card violations-card" id="violations-card" style="display: none;">
+                        <h3 class="card-title">
+                            <span>Violations</span>
+                            <span class="violation-count" id="violation-count">0</span>
+                        </h3>
+                        <div class="violations-list" id="violations-list">
+                            <!-- Populated by JavaScript -->
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Results List View -->
+                <div class="results-list-view" id="results-list-view" style="display: none;">
+                    <h2 class="list-title" id="list-title">All Results</h2>
+                    <div class="results-table-container">
+                        <table class="results-table">
+                            <thead>
+                                <tr>
+                                    <th>Status</th>
+                                    <th>Table</th>
+                                    <th>Layer</th>
+                                    <th>Pass Rate</th>
+                                    <th>Violations</th>
+                                    <th>Run Time</th>
+                                </tr>
+                            </thead>
+                            <tbody id="results-table-body">
+                                <!-- Populated by JavaScript -->
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Loading State -->
+            <div class="loading-state" id="loading-state" style="display: none;">
+                <div class="loading-spinner"></div>
+                <p>Loading validation results...</p>
+            </div>
+
+            <!-- Error State -->
+            <div class="error-state" id="error-state" style="display: none;">
+                <div class="error-icon">⚠️</div>
+                <h2>Error Loading Data</h2>
+                <p id="error-message">An error occurred while fetching data.</p>
+                <button class="btn-retry" onclick="refreshData()">Retry</button>
+            </div>
+        </main>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
