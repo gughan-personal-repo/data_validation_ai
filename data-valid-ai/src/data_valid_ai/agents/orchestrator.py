@@ -13,6 +13,7 @@ from data_valid_ai.models.rule import Rule, RuleLayer, RuleSeverity
 from data_valid_ai.models.validation_result import ValidationResult, ValidationStatus
 from data_valid_ai.models.violation import Violation
 from data_valid_ai.tools.cost_estimation import estimate_cost
+from data_valid_ai.tools.grain_identification import identify_grain
 from data_valid_ai.tools.partition_validation import get_partition_stats, validate_partition_key
 from data_valid_ai.tools.schema_validation import validate_schema
 from data_valid_ai.tools.quality_check import run_quality_check, create_violation_from_result
@@ -72,6 +73,7 @@ class OrchestratorAgent:
         rules: list[Rule] | None = None,
         budget_usd: float = DEFAULT_BUDGET_USD,
         auto_detect_keys: bool = True,
+        auto_detect_grain: bool = True,
     ) -> ValidationResult:
         """Run full validation on a table.
 
@@ -82,6 +84,7 @@ class OrchestratorAgent:
             rules: Rules to execute (auto-loads from config if not provided)
             budget_usd: Cost budget for validation queries
             auto_detect_keys: Auto-generate rules from PK/FK constraints
+            auto_detect_grain: Auto-detect table grain for context
 
         Returns:
             ValidationResult with all findings
@@ -110,7 +113,22 @@ class OrchestratorAgent:
             if key_rules:
                 rules = list(rules) + key_rules
                 result.metadata["auto_generated_rules"] = len(key_rules)
-        
+
+        # Auto-detect grain (what each row represents)
+        if auto_detect_grain:
+            try:
+                grain_analysis = identify_grain(
+                    self.project, dataset, table, use_llm=self.use_llm
+                )
+                result.metadata["grain_analysis"] = grain_analysis.model_dump()
+                logger.info(
+                    f"Detected grain for {table}: {grain_analysis.grain_columns} "
+                    f"({grain_analysis.overall_confidence.value})"
+                )
+            except Exception as e:
+                logger.warning(f"Grain detection failed for {table}: {e}")
+                result.metadata["grain_analysis"] = None
+
         # Phase 1: Left-shift validation (pre-execution checks)
         left_shift_passed = self._run_left_shift_validation(
             dataset=dataset,
@@ -142,10 +160,13 @@ class OrchestratorAgent:
             # Fetch schema and stats for enriched context
             schema_info = self._get_schema_for_summary(dataset, table)
             table_stats = self._get_table_stats_for_summary(dataset, table)
+            # Include grain context if detected
+            grain_context = result.metadata.get("grain_analysis")
             result.metadata["llm_summary"] = self._generate_summary(
                 result,
                 schema_info=schema_info,
                 table_stats=table_stats,
+                grain_context=grain_context,
             )
 
         return result
@@ -179,6 +200,7 @@ class OrchestratorAgent:
         result: ValidationResult,
         schema_info: list[dict] | None = None,
         table_stats: dict | None = None,
+        grain_context: dict | None = None,
     ) -> str:
         """Generate an LLM-powered summary of validation results.
 
@@ -188,6 +210,7 @@ class OrchestratorAgent:
             result: Validation result with violations
             schema_info: Optional table schema (columns, types)
             table_stats: Optional table statistics (row count, size)
+            grain_context: Optional grain analysis (what each row represents)
 
         Returns:
             AI-generated summary with specific recommendations
@@ -247,6 +270,21 @@ class OrchestratorAgent:
                 "size_gb": table_stats.get("total_logical_bytes", 0) / (1024**3),
             }
 
+        # Add grain context if available
+        grain_info = ""
+        if grain_context:
+            grain_cols = grain_context.get("grain_columns", [])
+            grain_type = grain_context.get("grain_type", "unknown")
+            confidence = grain_context.get("overall_confidence", "unknown")
+            if grain_cols:
+                data["grain"] = {
+                    "columns": grain_cols,
+                    "type": grain_type,
+                    "confidence": confidence,
+                    "description": f"Each row represents a unique {grain_type} combination of: {', '.join(grain_cols)}",
+                }
+                grain_info = f"\nTable grain: Each row represents a unique {grain_type} combination of [{', '.join(grain_cols)}] (confidence: {confidence})."
+
         # Prompt for plain text output (no JSON)
         question = """Analyze these validation failures.
 
@@ -266,7 +304,7 @@ Priority
 
 Use the exact table and column names. No placeholders."""
 
-        context = f"""Table: {result.table} ({result.layer} layer)
+        context = f"""Table: {result.table} ({result.layer} layer){grain_info}
 Return plain text with simple headers. Do NOT return JSON."""
 
         return self.gemini.analyze_data(

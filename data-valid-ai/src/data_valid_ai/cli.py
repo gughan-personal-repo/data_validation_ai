@@ -78,37 +78,56 @@ def _display_validation_result(result) -> None:
     import re
     from rich.text import Text
     from rich.syntax import Syntax
-    
+
     # Status header
     status_colors = {
         "passed": "green",
-        "warning": "yellow", 
+        "warning": "yellow",
         "failed": "red",
         "error": "red",
     }
     color = status_colors.get(result.status.value, "white")
-    
+
     console.print(Panel(
         f"[bold {color}]{result.status.value.upper()}[/]",
         title="Validation Result",
         subtitle=f"Run ID: {result.run_id}",
     ))
-    
+
+    # Display grain info if detected
+    grain = result.metadata.get("grain_analysis")
+    if grain and grain.get("grain_columns"):
+        grain_cols = ", ".join(grain["grain_columns"])
+        grain_type = grain.get("grain_type", "unknown")
+        confidence = grain.get("overall_confidence", "unknown")
+        conf_color = {
+            "confirmed": "green",
+            "high": "green",
+            "medium": "yellow",
+            "low": "red",
+            "inferred": "dim",
+        }.get(confidence.lower(), "white")
+        console.print(
+            f"[bold cyan]Table Grain:[/] [{grain_cols}] ({grain_type}) "
+            f"- Confidence: [{conf_color}]{confidence.upper()}[/]"
+        )
+        console.print()
+
     # Summary table
     table = Table(title="Summary")
     table.add_column("Metric", style="cyan")
     table.add_column("Value", style="white")
-    
+
     table.add_row("Table", result.table)
     table.add_row("Layer", result.layer)
     table.add_row("Rules Executed", str(result.rules_executed))
     table.add_row("Rules Passed", f"[green]{result.rules_passed}[/]")
     table.add_row("Rules Failed", f"[red]{result.rules_failed}[/]")
     table.add_row("Pass Rate", f"{result.pass_rate:.1f}%")
-    
+
     if result.duration_seconds:
         table.add_row("Duration", f"{result.duration_seconds:.2f}s")
-    
+
     console.print(table)
     
     # Show passed rules
@@ -351,6 +370,39 @@ def partitions(table: str, project: str) -> None:
 
 
 @main.command()
+@click.option("--project", "-p", envvar="GOOGLE_CLOUD_PROJECT", required=True, help="GCP project ID")
+@click.option("--dataset", "-d", required=True, help="BigQuery dataset containing validation results")
+@click.option("--table", "-t", default="validation_results", help="Validation results table name")
+@click.option("--host", "-h", default="127.0.0.1", help="Host to bind to")
+@click.option("--port", default=8080, type=int, help="Port to listen on")
+def dashboard(project: str, dataset: str, table: str, host: str, port: int) -> None:
+    """Start the validation results web dashboard.
+
+    Launches a web UI to view validation results stored in BigQuery.
+
+    Example:
+        data-valid-ai dashboard --project my-project --dataset my_dataset
+    """
+    try:
+        import uvicorn
+    except ImportError:
+        console.print("[red]Error:[/] Web dependencies not installed.")
+        console.print("Run: [bold]pip install 'data-valid-ai[web]'[/]")
+        raise SystemExit(1)
+
+    from data_valid_ai.web import create_app
+
+    console.print(f"[bold blue]Starting Validation Dashboard[/]")
+    console.print(f"  Project: {project}")
+    console.print(f"  Dataset: {dataset}.{table}")
+    console.print(f"  URL: [link=http://{host}:{port}]http://{host}:{port}[/link]")
+    console.print()
+
+    app = create_app(project=project, dataset=dataset, table=table)
+    uvicorn.run(app, host=host, port=port, log_level="info")
+
+
+@main.command()
 @click.option("--port", "-p", type=int, default=8080)
 @click.option("--mode", "-m", type=click.Choice(["stdio", "http"]), default="stdio")
 def serve(port: int, mode: str) -> None:
@@ -365,46 +417,264 @@ def configure() -> None:
     from data_valid_ai.vertex.config import VertexConfig
     from pathlib import Path
     import os
-    
+
     console.print("[bold blue]Configuration Wizard[/]")
     console.print()
-    
+
     # Get current config or defaults
     try:
         config = VertexConfig.load()
         console.print("[dim]Loaded existing configuration[/]")
     except Exception:
         config = VertexConfig(project="")
-    
+
     # Prompt for values
     project = click.prompt(
         "GCP Project ID",
         default=config.project or os.environ.get("GOOGLE_CLOUD_PROJECT", ""),
     )
-    
+
     location = click.prompt(
         "GCP Location",
         default=config.location,
     )
-    
+
     budget = click.prompt(
         "Default budget (USD)",
         default=config.default_budget_usd,
         type=float,
     )
-    
+
     # Create new config
     new_config = VertexConfig(
         project=project,
         location=location,
         default_budget_usd=budget,
     )
-    
+
     # Save
     config_path = Path.home() / ".data-valid-ai" / "config.yaml"
     new_config.save(config_path)
-    
+
     console.print(f"\n[green]✓[/] Configuration saved to {config_path}")
+
+
+@main.command()
+@click.argument("table")
+@click.option("--project", "-p", envvar="GOOGLE_CLOUD_PROJECT", help="GCP project ID")
+@click.option("--no-llm", is_flag=True, help="Disable LLM inference for grain detection")
+@click.option("--no-cache", is_flag=True, help="Ignore cached grain analysis")
+def grain(table: str, project: str, no_llm: bool, no_cache: bool) -> None:
+    """Detect and display the grain (what each row represents) of a table.
+
+    TABLE should be in format: project.dataset.table or dataset.table
+    """
+    from data_valid_ai.tools.grain_identification import (
+        identify_grain,
+        format_grain_for_display,
+    )
+    import os
+
+    # Parse table name
+    parts = table.split(".")
+    if len(parts) == 3:
+        proj, dataset, tbl = parts
+    elif len(parts) == 2:
+        proj = project or os.environ.get("GOOGLE_CLOUD_PROJECT", "")
+        dataset, tbl = parts
+    else:
+        console.print("[red]Error:[/] Table must be in format project.dataset.table or dataset.table")
+        raise SystemExit(1)
+
+    if not proj:
+        console.print("[red]Error:[/] No project specified. Use --project or set GOOGLE_CLOUD_PROJECT")
+        raise SystemExit(1)
+
+    console.print(f"[bold blue]Detecting grain[/] for {proj}.{dataset}.{tbl}")
+    console.print()
+
+    try:
+        with console.status("[bold green]Analyzing table grain..."):
+            analysis = identify_grain(
+                proj, dataset, tbl,
+                use_cache=not no_cache,
+                use_llm=not no_llm,
+            )
+
+        # Display results
+        if analysis.grain_columns:
+            # Main result
+            grain_cols = ", ".join(analysis.grain_columns)
+            conf_color = {
+                "confirmed": "green",
+                "high": "green",
+                "medium": "yellow",
+                "low": "red",
+                "inferred": "dim",
+            }.get(analysis.overall_confidence.value, "white")
+
+            console.print(Panel(
+                f"[bold]{grain_cols}[/]\n"
+                f"Type: {analysis.grain_type.value}\n"
+                f"Confidence: [{conf_color}]{analysis.overall_confidence.value.upper()}[/] ({analysis.confidence_score:.0%})",
+                title="[bold cyan]Table Grain[/]",
+            ))
+
+            # Statistics
+            if analysis.total_rows > 0:
+                stats_table = Table(title="Grain Statistics")
+                stats_table.add_column("Metric", style="cyan")
+                stats_table.add_column("Value", style="white")
+
+                stats_table.add_row("Total Rows", f"{analysis.total_rows:,}")
+                stats_table.add_row("Distinct Grain Values", f"{analysis.distinct_grain_values:,}")
+                stats_table.add_row("Duplicates", f"[{'red' if analysis.duplicate_count > 0 else 'green'}]{analysis.duplicate_count:,}[/]")
+                stats_table.add_row("Null Grain Rows", f"[{'red' if analysis.null_grain_rows > 0 else 'green'}]{analysis.null_grain_rows:,}[/]")
+
+                console.print(stats_table)
+
+            # Signals
+            if analysis.signals:
+                console.print()
+                console.print("[bold]Detection Signals:[/]")
+                for signal in analysis.signals:
+                    cols = ", ".join(signal.columns)
+                    console.print(
+                        f"  • {signal.source.value}: [{cols}] "
+                        f"({signal.confidence:.0%}) - [dim]{signal.evidence[:60]}...[/]"
+                        if len(signal.evidence) > 60
+                        else f"  • {signal.source.value}: [{cols}] "
+                        f"({signal.confidence:.0%}) - [dim]{signal.evidence}[/]"
+                    )
+
+            # LLM reasoning
+            if analysis.llm_reasoning:
+                console.print()
+                console.print(Panel(
+                    f"[dim]{analysis.llm_reasoning}[/]",
+                    title="[bold]LLM Reasoning[/]",
+                ))
+
+            # Human confirmed status
+            if analysis.human_confirmed:
+                console.print()
+                console.print("[green]✓ Human confirmed[/]")
+        else:
+            console.print("[yellow]⚠ Could not determine table grain[/]")
+            console.print()
+            console.print("Try setting the grain manually:")
+            console.print(f"  data-valid-ai set-grain {table} col1,col2")
+
+    except Exception as e:
+        console.print(f"[red]Error:[/] {e}")
+        raise SystemExit(1)
+
+
+@main.command("set-grain")
+@click.argument("table")
+@click.argument("columns")
+@click.option("--project", "-p", envvar="GOOGLE_CLOUD_PROJECT", help="GCP project ID")
+@click.option("--type", "-t", "grain_type",
+              type=click.Choice(["single", "composite", "surrogate", "natural"]),
+              default="composite", help="Type of grain")
+def set_grain(table: str, columns: str, project: str, grain_type: str) -> None:
+    """Set a manual grain override for a table.
+
+    TABLE should be in format: project.dataset.table or dataset.table
+    COLUMNS should be comma-separated column names (e.g., customer_id,order_date)
+
+    Example:
+        data-valid-ai set-grain myproject.dataset.orders order_id,line_item_id
+    """
+    from data_valid_ai.tools.grain_identification import set_grain_override
+    import os
+
+    # Parse table name
+    parts = table.split(".")
+    if len(parts) == 3:
+        proj, dataset, tbl = parts
+    elif len(parts) == 2:
+        proj = project or os.environ.get("GOOGLE_CLOUD_PROJECT", "")
+        dataset, tbl = parts
+    else:
+        console.print("[red]Error:[/] Table must be in format project.dataset.table or dataset.table")
+        raise SystemExit(1)
+
+    if not proj:
+        console.print("[red]Error:[/] No project specified. Use --project or set GOOGLE_CLOUD_PROJECT")
+        raise SystemExit(1)
+
+    # Parse columns
+    grain_columns = [c.strip() for c in columns.split(",") if c.strip()]
+    if not grain_columns:
+        console.print("[red]Error:[/] At least one column must be specified")
+        raise SystemExit(1)
+
+    console.print(f"[bold blue]Setting grain override[/] for {proj}.{dataset}.{tbl}")
+    console.print(f"Columns: {', '.join(grain_columns)}")
+    console.print(f"Type: {grain_type}")
+    console.print()
+
+    try:
+        with console.status("[bold green]Validating and saving grain..."):
+            analysis = set_grain_override(
+                proj, dataset, tbl,
+                grain_columns=grain_columns,
+                grain_type=grain_type,
+            )
+
+        console.print("[green]✓[/] Grain override saved successfully")
+        console.print()
+
+        # Show stats
+        if analysis.duplicate_count > 0:
+            console.print(f"[yellow]⚠ Warning:[/] {analysis.duplicate_count:,} duplicate grain values detected")
+        if analysis.null_grain_rows > 0:
+            console.print(f"[yellow]⚠ Warning:[/] {analysis.null_grain_rows:,} rows have NULL grain values")
+
+        if analysis.duplicate_count == 0 and analysis.null_grain_rows == 0:
+            console.print("[green]✓[/] Grain is unique with no NULLs")
+
+    except ValueError as e:
+        console.print(f"[red]Error:[/] {e}")
+        raise SystemExit(1)
+    except Exception as e:
+        console.print(f"[red]Error:[/] {e}")
+        raise SystemExit(1)
+
+
+@main.command("clear-grain")
+@click.argument("table")
+@click.option("--project", "-p", envvar="GOOGLE_CLOUD_PROJECT", help="GCP project ID")
+def clear_grain(table: str, project: str) -> None:
+    """Clear cached grain analysis for a table.
+
+    TABLE should be in format: project.dataset.table or dataset.table
+    """
+    from data_valid_ai.tools.grain_identification import clear_grain_cache
+    import os
+
+    # Parse table name
+    parts = table.split(".")
+    if len(parts) == 3:
+        proj, dataset, tbl = parts
+    elif len(parts) == 2:
+        proj = project or os.environ.get("GOOGLE_CLOUD_PROJECT", "")
+        dataset, tbl = parts
+    else:
+        console.print("[red]Error:[/] Table must be in format project.dataset.table or dataset.table")
+        raise SystemExit(1)
+
+    if not proj:
+        console.print("[red]Error:[/] No project specified. Use --project or set GOOGLE_CLOUD_PROJECT")
+        raise SystemExit(1)
+
+    cleared = clear_grain_cache(proj, dataset, tbl)
+
+    if cleared:
+        console.print(f"[green]✓[/] Cleared grain cache for {proj}.{dataset}.{tbl}")
+    else:
+        console.print(f"[dim]No cached grain found for {proj}.{dataset}.{tbl}[/]")
 
 
 if __name__ == "__main__":

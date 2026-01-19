@@ -1,11 +1,15 @@
 # Silver Layer Validation Rules
-# These rules focus on data quality, uniqueness, and referential integrity
+# Focus: Data quality, uniqueness, referential integrity, format validation
+# Reference: data_validation_rules.md
 
 name: silver_rules
 layer: silver
 
 rules:
-  # Completeness Rules
+  # ============================================================================
+  # DATA COMPLETENESS (SLV-CMP-*)
+  # ============================================================================
+
   - id: SLV-CMP-001
     name: Required Field Non-Null
     description: Critical fields must not be null
@@ -21,14 +25,30 @@ rules:
     enabled: true
     tags: [completeness, critical]
 
+  - id: SLV-CMP-002
+    name: Conditional Nullability
+    description: Fields null only when specific conditions are met
+    category: completeness
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {nullable_column} IS NULL
+        AND NOT ({null_allowed_condition})
+      LIMIT 100
+    parameters:
+      nullable_column: secondary_email
+      null_allowed_condition: "account_type = 'BASIC'"
+    enabled: false
+    tags: [completeness, conditional]
+
   - id: SLV-CMP-003
     name: Completeness Percentage
     description: Column should have >= X% non-null values
     category: completeness
     severity: high
     sql_template: |
-      SELECT 
-        ROUND(COUNTIF({column} IS NOT NULL) * 100.0 / COUNT(*), 2) as pct
+      SELECT ROUND(COUNTIF({column} IS NOT NULL) * 100.0 / COUNT(*), 2) AS completeness_pct
       FROM `{project}.{dataset}.{table}`
     parameters:
       column: email
@@ -37,25 +57,276 @@ rules:
     enabled: true
     tags: [completeness]
 
-  # Uniqueness Rules
+  - id: SLV-CMP-004
+    name: Cross-Field Completeness
+    description: If field A is populated, field B must also be populated
+    category: completeness
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {field_a} IS NOT NULL
+        AND {field_b} IS NULL
+      LIMIT 100
+    parameters:
+      field_a: shipping_address
+      field_b: shipping_city
+    enabled: false
+    tags: [completeness, cross_field]
+
+  - id: SLV-CMP-005
+    name: Record Completeness Score
+    description: Calculate and threshold overall record completeness
+    category: completeness
+    severity: medium
+    sql_template: |
+      WITH field_counts AS (
+        SELECT
+          {record_id_column},
+          {completeness_calculation} AS fields_populated,
+          {total_fields} AS total_fields
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT
+        {record_id_column},
+        fields_populated,
+        total_fields,
+        ROUND(fields_populated * 100.0 / total_fields, 2) AS completeness_pct
+      FROM field_counts
+      WHERE fields_populated * 100.0 / total_fields < {min_completeness_pct}
+      LIMIT 100
+    parameters:
+      record_id_column: id
+      completeness_calculation: "IF(col1 IS NOT NULL, 1, 0) + IF(col2 IS NOT NULL, 1, 0)"
+      total_fields: 2
+      min_completeness_pct: 80
+    enabled: false
+    tags: [completeness, score]
+
+  # ============================================================================
+  # DATA UNIQUENESS (SLV-UNQ-*)
+  # ============================================================================
+
   - id: SLV-UNQ-001
     name: Primary Key Uniqueness
     description: Primary key columns must be unique
     category: uniqueness
     severity: critical
     sql_template: |
-      SELECT {pk_column}, COUNT(*) as cnt
+      SELECT {pk_columns}, COUNT(*) AS duplicate_count
       FROM `{project}.{dataset}.{table}`
-      GROUP BY {pk_column}
+      GROUP BY {pk_columns}
       HAVING COUNT(*) > 1
       LIMIT 100
     parameters:
-      pk_column: id
-    depends_on: [SLV-CMP-001]
+      pk_columns: id
+    skip_if_failed: [SLV-CMP-001]
     enabled: true
     tags: [uniqueness, critical]
 
-  # Format Rules
+  - id: SLV-UNQ-002
+    name: Composite Key Uniqueness
+    description: Combination of columns must be unique
+    category: uniqueness
+    severity: critical
+    sql_template: |
+      SELECT {composite_key_columns}, COUNT(*) AS duplicate_count
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {composite_key_columns}
+      HAVING COUNT(*) > 1
+      LIMIT 100
+    parameters:
+      composite_key_columns: "customer_id, order_date, product_id"
+    enabled: false
+    tags: [uniqueness, composite, critical]
+
+  - id: SLV-UNQ-003
+    name: Natural Key Uniqueness
+    description: Business/natural keys should be unique
+    category: uniqueness
+    severity: high
+    sql_template: |
+      SELECT {natural_key_columns}, COUNT(*) AS duplicate_count
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {natural_key_columns}
+      HAVING COUNT(*) > 1
+      LIMIT 100
+    parameters:
+      natural_key_columns: email
+    enabled: false
+    tags: [uniqueness, natural_key]
+
+  - id: SLV-UNQ-004
+    name: Duplicate Detection
+    description: Identify semantic duplicates based on business rules
+    category: uniqueness
+    severity: high
+    sql_template: |
+      SELECT {match_columns}, COUNT(*) AS duplicate_count
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {match_columns}
+      HAVING COUNT(*) > 1
+      LIMIT 100
+    parameters:
+      match_columns: "LOWER(TRIM(name)), phone_number"
+    enabled: false
+    tags: [uniqueness, duplicates]
+
+  - id: SLV-UNQ-005
+    name: Near-Duplicate Detection
+    description: Fuzzy matching to find potential duplicates
+    category: uniqueness
+    severity: medium
+    sql_template: |
+      WITH normalized AS (
+        SELECT
+          {record_id_column},
+          LOWER(REGEXP_REPLACE({match_column}, r'[^a-zA-Z0-9]', '')) AS normalized_value
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT
+        a.{record_id_column} AS record_1,
+        b.{record_id_column} AS record_2,
+        a.normalized_value
+      FROM normalized a
+      INNER JOIN normalized b
+        ON a.normalized_value = b.normalized_value
+        AND a.{record_id_column} < b.{record_id_column}
+      LIMIT 100
+    parameters:
+      record_id_column: id
+      match_column: company_name
+    enabled: false
+    tags: [uniqueness, fuzzy]
+
+  # ============================================================================
+  # REFERENTIAL INTEGRITY (SLV-REF-*)
+  # ============================================================================
+
+  - id: SLV-REF-001
+    name: Foreign Key Validity
+    description: FK values must exist in parent table
+    category: referential_integrity
+    severity: critical
+    sql_template: |
+      SELECT c.{fk_column}, COUNT(*) AS orphan_count
+      FROM `{project}.{dataset}.{table}` c
+      LEFT JOIN `{project}.{parent_dataset}.{parent_table}` p
+        ON c.{fk_column} = p.{pk_column}
+      WHERE c.{fk_column} IS NOT NULL
+        AND p.{pk_column} IS NULL
+      GROUP BY c.{fk_column}
+      LIMIT 100
+    parameters:
+      fk_column: customer_id
+      parent_dataset: silver
+      parent_table: customers
+      pk_column: id
+    skip_if_failed: [SLV-UNQ-001]
+    enabled: false
+    tags: [referential, critical]
+
+  - id: SLV-REF-002
+    name: Orphan Record Detection
+    description: Child records without parent must be flagged
+    category: referential_integrity
+    severity: high
+    sql_template: |
+      SELECT c.*
+      FROM `{project}.{dataset}.{table}` c
+      LEFT JOIN `{project}.{parent_dataset}.{parent_table}` p
+        ON c.{fk_column} = p.{pk_column}
+      WHERE c.{fk_column} IS NOT NULL
+        AND p.{pk_column} IS NULL
+      LIMIT 100
+    parameters:
+      fk_column: parent_id
+      parent_dataset: silver
+      parent_table: parent_records
+      pk_column: id
+    enabled: false
+    tags: [referential, orphans]
+
+  - id: SLV-REF-003
+    name: Cross-Table Consistency
+    description: Related records across tables must be consistent
+    category: referential_integrity
+    severity: high
+    sql_template: |
+      SELECT
+        a.{join_column},
+        a.{compare_column_a} AS value_in_table_a,
+        b.{compare_column_b} AS value_in_table_b
+      FROM `{project}.{dataset}.{table}` a
+      INNER JOIN `{project}.{related_dataset}.{related_table}` b
+        ON a.{join_column} = b.{join_column}
+      WHERE a.{compare_column_a} != b.{compare_column_b}
+      LIMIT 100
+    parameters:
+      join_column: order_id
+      compare_column_a: total_amount
+      related_dataset: silver
+      related_table: order_summary
+      compare_column_b: calculated_total
+    enabled: false
+    tags: [referential, consistency]
+
+  - id: SLV-REF-004
+    name: Lookup Value Validation
+    description: Values must exist in reference/lookup tables
+    category: referential_integrity
+    severity: critical
+    sql_template: |
+      SELECT DISTINCT {lookup_column} AS invalid_value
+      FROM `{project}.{dataset}.{table}`
+      WHERE {lookup_column} IS NOT NULL
+        AND {lookup_column} NOT IN (
+          SELECT {reference_column}
+          FROM `{project}.{reference_dataset}.{reference_table}`
+        )
+      LIMIT 100
+    parameters:
+      lookup_column: country_code
+      reference_dataset: reference
+      reference_table: countries
+      reference_column: code
+    enabled: false
+    tags: [referential, lookup, critical]
+
+  - id: SLV-REF-005
+    name: Hierarchical Integrity
+    description: Parent-child hierarchies must be valid (no cycles)
+    category: referential_integrity
+    severity: high
+    sql_template: |
+      WITH RECURSIVE hierarchy AS (
+        SELECT {id_column}, {parent_column}, 1 AS depth, ARRAY[{id_column}] AS path
+        FROM `{project}.{dataset}.{table}`
+        WHERE {parent_column} IS NULL
+        UNION ALL
+        SELECT c.{id_column}, c.{parent_column}, h.depth + 1,
+               ARRAY_CONCAT(h.path, [c.{id_column}])
+        FROM `{project}.{dataset}.{table}` c
+        INNER JOIN hierarchy h ON c.{parent_column} = h.{id_column}
+        WHERE h.depth < {max_depth}
+          AND c.{id_column} NOT IN UNNEST(h.path)
+      )
+      SELECT t.{id_column}, t.{parent_column}, 'Cycle or orphan detected' AS issue
+      FROM `{project}.{dataset}.{table}` t
+      LEFT JOIN hierarchy h ON t.{id_column} = h.{id_column}
+      WHERE h.{id_column} IS NULL AND t.{parent_column} IS NOT NULL
+      LIMIT 100
+    parameters:
+      id_column: id
+      parent_column: parent_id
+      max_depth: 50
+    enabled: false
+    tags: [referential, hierarchy]
+
+  # ============================================================================
+  # DATA TYPE & FORMAT VALIDATION (SLV-FMT-*)
+  # ============================================================================
+
   - id: SLV-FMT-001
     name: Date Format Validation
     description: Dates must be valid and in expected format
@@ -64,16 +335,61 @@ rules:
     sql_template: |
       SELECT *
       FROM `{project}.{dataset}.{table}`
-      WHERE SAFE_CAST({date_column} AS DATE) IS NULL
-        AND {date_column} IS NOT NULL
+      WHERE {date_column} IS NOT NULL
+        AND SAFE_CAST({date_column} AS DATE) IS NULL
       LIMIT 100
     parameters:
       date_column: created_date
     enabled: true
-    tags: [format, date]
+    tags: [format, date, critical]
+
+  - id: SLV-FMT-002
+    name: Timestamp Consistency
+    description: Timestamps in consistent timezone (UTC preferred)
+    category: format
+    severity: high
+    sql_template: |
+      SELECT
+        {record_id_column},
+        {timestamp_column},
+        'Timestamp may have timezone issues' AS issue
+      FROM `{project}.{dataset}.{table}`
+      WHERE {timestamp_column} IS NOT NULL
+        AND (
+          EXTRACT(HOUR FROM {timestamp_column}) = 0
+          AND EXTRACT(MINUTE FROM {timestamp_column}) = 0
+          AND EXTRACT(SECOND FROM {timestamp_column}) = 0
+        )
+      LIMIT 100
+    parameters:
+      record_id_column: id
+      timestamp_column: event_timestamp
+    enabled: false
+    tags: [format, timestamp]
+
+  - id: SLV-FMT-003
+    name: Numeric Precision
+    description: Numbers within expected precision/scale
+    category: format
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {numeric_column} IS NOT NULL
+        AND (
+          ABS({numeric_column}) > {max_value}
+          OR ROUND({numeric_column}, {expected_scale}) != {numeric_column}
+        )
+      LIMIT 100
+    parameters:
+      numeric_column: amount
+      max_value: 999999999999.99
+      expected_scale: 2
+    enabled: false
+    tags: [format, numeric]
 
   - id: SLV-FMT-004
-    name: Email Format Validation
+    name: Email Format
     description: Email fields match valid email pattern
     category: format
     severity: medium
@@ -81,14 +397,129 @@ rules:
       SELECT *
       FROM `{project}.{dataset}.{table}`
       WHERE {email_column} IS NOT NULL
-        AND NOT REGEXP_CONTAINS({email_column}, r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
+        AND NOT REGEXP_CONTAINS(
+          {email_column},
+          r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+        )
       LIMIT 100
     parameters:
       email_column: email
     enabled: true
     tags: [format, email]
 
-  # Range Rules
+  - id: SLV-FMT-005
+    name: Phone Number Format
+    description: Phone numbers in standardized format
+    category: format
+    severity: medium
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {phone_column} IS NOT NULL
+        AND NOT REGEXP_CONTAINS(
+          {phone_column},
+          r'^\+?[1-9]\d{1,14}$'
+        )
+      LIMIT 100
+    parameters:
+      phone_column: phone_number
+    enabled: false
+    tags: [format, phone]
+
+  - id: SLV-FMT-006
+    name: URL Format Validation
+    description: URLs are syntactically valid
+    category: format
+    severity: medium
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {url_column} IS NOT NULL
+        AND NOT REGEXP_CONTAINS(
+          {url_column},
+          r'^https?://[a-zA-Z0-9][a-zA-Z0-9-]*(\.[a-zA-Z0-9-]+)+(:[0-9]+)?(/.*)?$'
+        )
+      LIMIT 100
+    parameters:
+      url_column: website_url
+    enabled: false
+    tags: [format, url]
+
+  - id: SLV-FMT-007
+    name: Boolean Standardization
+    description: Boolean values normalized (true/false, not 1/0/yes/no mix)
+    category: format
+    severity: high
+    sql_template: |
+      SELECT DISTINCT {boolean_column} AS non_standard_value, COUNT(*) AS occurrences
+      FROM `{project}.{dataset}.{table}`
+      WHERE CAST({boolean_column} AS STRING) NOT IN ('true', 'false', 'TRUE', 'FALSE', '1', '0')
+        AND {boolean_column} IS NOT NULL
+      GROUP BY {boolean_column}
+      LIMIT 100
+    parameters:
+      boolean_column: is_active
+    enabled: false
+    tags: [format, boolean]
+
+  - id: SLV-FMT-008
+    name: Currency Code Validation
+    description: Currency codes match ISO 4217
+    category: format
+    severity: high
+    sql_template: |
+      SELECT DISTINCT {currency_column} AS invalid_currency
+      FROM `{project}.{dataset}.{table}`
+      WHERE {currency_column} IS NOT NULL
+        AND {currency_column} NOT IN (
+          'USD', 'EUR', 'GBP', 'JPY', 'CHF', 'AUD', 'CAD', 'CNY', 'INR', 'MXN',
+          'BRL', 'RUB', 'KRW', 'SGD', 'HKD', 'NOK', 'SEK', 'DKK', 'NZD', 'ZAR'
+        )
+      LIMIT 100
+    parameters:
+      currency_column: currency_code
+    enabled: false
+    tags: [format, currency]
+
+  - id: SLV-FMT-009
+    name: Country Code Validation
+    description: Country codes match ISO 3166
+    category: format
+    severity: high
+    sql_template: |
+      SELECT DISTINCT {country_column} AS invalid_country
+      FROM `{project}.{dataset}.{table}`
+      WHERE {country_column} IS NOT NULL
+        AND LENGTH({country_column}) != 2
+      LIMIT 100
+    parameters:
+      country_column: country_code
+    enabled: false
+    tags: [format, country]
+
+  - id: SLV-FMT-010
+    name: UUID Format Validation
+    description: UUIDs match standard format
+    category: format
+    severity: medium
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {uuid_column} IS NOT NULL
+        AND NOT REGEXP_CONTAINS(
+          {uuid_column},
+          r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+        )
+      LIMIT 100
+    parameters:
+      uuid_column: uuid
+    enabled: false
+    tags: [format, uuid]
+
+  # ============================================================================
+  # RANGE & BOUNDARY VALIDATION (SLV-RNG-*)
+  # ============================================================================
+
   - id: SLV-RNG-001
     name: Numeric Range Check
     description: Values within min/max boundaries
@@ -97,7 +528,8 @@ rules:
     sql_template: |
       SELECT *
       FROM `{project}.{dataset}.{table}`
-      WHERE {column} < {min_value} OR {column} > {max_value}
+      WHERE {column} IS NOT NULL
+        AND ({column} < {min_value} OR {column} > {max_value})
       LIMIT 100
     parameters:
       column: amount
@@ -105,6 +537,60 @@ rules:
       max_value: 1000000
     enabled: true
     tags: [range, boundary]
+
+  - id: SLV-RNG-002
+    name: Date Range Check
+    description: Dates within valid range (not future, not too old)
+    category: range
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {date_column} IS NOT NULL
+        AND (
+          {date_column} > CURRENT_DATE()
+          OR {date_column} < DATE_SUB(CURRENT_DATE(), INTERVAL {max_age_years} YEAR)
+        )
+      LIMIT 100
+    parameters:
+      date_column: transaction_date
+      max_age_years: 10
+    enabled: false
+    tags: [range, date]
+
+  - id: SLV-RNG-003
+    name: Percentage Bounds
+    description: Percentage fields between 0-100
+    category: range
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {percentage_column} IS NOT NULL
+        AND ({percentage_column} < 0 OR {percentage_column} > 100)
+      LIMIT 100
+    parameters:
+      percentage_column: discount_pct
+    enabled: false
+    tags: [range, percentage]
+
+  - id: SLV-RNG-004
+    name: Age Validation
+    description: Age values within reasonable bounds
+    category: range
+    severity: medium
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {age_column} IS NOT NULL
+        AND ({age_column} < {min_age} OR {age_column} > {max_age})
+      LIMIT 100
+    parameters:
+      age_column: age
+      min_age: 0
+      max_age: 150
+    enabled: false
+    tags: [range, age]
 
   - id: SLV-RNG-005
     name: Negative Value Check
@@ -114,14 +600,146 @@ rules:
     sql_template: |
       SELECT *
       FROM `{project}.{dataset}.{table}`
-      WHERE {column} < 0
+      WHERE {column} IS NOT NULL AND {column} < 0
       LIMIT 100
     parameters:
       column: quantity
     enabled: true
     tags: [range, positive]
 
-  # Consistency Rules
+  - id: SLV-RNG-006
+    name: Zero Value Check
+    description: Fields that should be non-zero are validated
+    category: range
+    severity: medium
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {column} IS NOT NULL AND {column} = 0
+      LIMIT 100
+    parameters:
+      column: unit_price
+    enabled: false
+    tags: [range, non_zero]
+
+  - id: SLV-RNG-007
+    name: String Length Validation
+    description: Strings within expected length bounds
+    category: range
+    severity: medium
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {string_column} IS NOT NULL
+        AND (LENGTH({string_column}) < {min_length} OR LENGTH({string_column}) > {max_length})
+      LIMIT 100
+    parameters:
+      string_column: description
+      min_length: 1
+      max_length: 1000
+    enabled: false
+    tags: [range, string_length]
+
+  # ============================================================================
+  # PATTERN & DOMAIN VALIDATION (SLV-PAT-*)
+  # ============================================================================
+
+  - id: SLV-PAT-001
+    name: Regex Pattern Match
+    description: Values match expected regex pattern
+    category: pattern
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {column} IS NOT NULL
+        AND NOT REGEXP_CONTAINS({column}, r'{pattern}')
+      LIMIT 100
+    parameters:
+      column: product_code
+      pattern: "^[A-Z]{3}-[0-9]{4}$"
+    enabled: false
+    tags: [pattern, regex]
+
+  - id: SLV-PAT-002
+    name: Enumeration Validation
+    description: Values belong to allowed set of values
+    category: pattern
+    severity: critical
+    sql_template: |
+      SELECT DISTINCT {column} AS invalid_value, COUNT(*) AS count
+      FROM `{project}.{dataset}.{table}`
+      WHERE {column} IS NOT NULL
+        AND {column} NOT IN ({allowed_values})
+      GROUP BY {column}
+      LIMIT 100
+    parameters:
+      column: status
+      allowed_values: "'ACTIVE', 'INACTIVE', 'PENDING', 'DELETED'"
+    enabled: false
+    tags: [pattern, enum, critical]
+
+  - id: SLV-PAT-003
+    name: Category Validation
+    description: Category fields contain valid categories
+    category: pattern
+    severity: high
+    sql_template: |
+      SELECT DISTINCT {category_column} AS invalid_category
+      FROM `{project}.{dataset}.{table}`
+      WHERE {category_column} IS NOT NULL
+        AND {category_column} NOT IN (
+          SELECT {category_pk}
+          FROM `{project}.{category_dataset}.{category_table}`
+        )
+      LIMIT 100
+    parameters:
+      category_column: category_id
+      category_dataset: reference
+      category_table: categories
+      category_pk: id
+    enabled: false
+    tags: [pattern, category]
+
+  - id: SLV-PAT-004
+    name: Status Code Validation
+    description: Status codes are from valid set
+    category: pattern
+    severity: high
+    sql_template: |
+      SELECT DISTINCT {status_column} AS invalid_status, COUNT(*) AS count
+      FROM `{project}.{dataset}.{table}`
+      WHERE {status_column} IS NOT NULL
+        AND {status_column} NOT IN ({valid_statuses})
+      GROUP BY {status_column}
+      LIMIT 100
+    parameters:
+      status_column: order_status
+      valid_statuses: "'NEW', 'PROCESSING', 'SHIPPED', 'DELIVERED', 'CANCELLED', 'RETURNED'"
+    enabled: false
+    tags: [pattern, status]
+
+  - id: SLV-PAT-005
+    name: Code Format Validation
+    description: Business codes match expected format (SKU, etc.)
+    category: pattern
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {code_column} IS NOT NULL
+        AND NOT REGEXP_CONTAINS({code_column}, r'{code_pattern}')
+      LIMIT 100
+    parameters:
+      code_column: sku
+      code_pattern: "^[A-Z0-9]{6,12}$"
+    enabled: false
+    tags: [pattern, code]
+
+  # ============================================================================
+  # CONSISTENCY & CROSS-FIELD VALIDATION (SLV-CON-*)
+  # ============================================================================
+
   - id: SLV-CON-001
     name: Start/End Date Logic
     description: Start date must be before end date
@@ -130,10 +748,386 @@ rules:
     sql_template: |
       SELECT *
       FROM `{project}.{dataset}.{table}`
-      WHERE {start_date} > {end_date}
+      WHERE {start_date_column} IS NOT NULL
+        AND {end_date_column} IS NOT NULL
+        AND {start_date_column} > {end_date_column}
       LIMIT 100
     parameters:
-      start_date: start_date
-      end_date: end_date
+      start_date_column: start_date
+      end_date_column: end_date
     enabled: true
-    tags: [consistency, temporal]
+    tags: [consistency, temporal, critical]
+
+  - id: SLV-CON-002
+    name: Calculated Field Validation
+    description: Derived fields match expected calculation
+    category: consistency
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {derived_column} IS NOT NULL
+        AND ABS({derived_column} - ({calculation})) > {tolerance}
+      LIMIT 100
+    parameters:
+      derived_column: total_amount
+      calculation: "quantity * unit_price"
+      tolerance: 0.01
+    enabled: false
+    tags: [consistency, calculated]
+
+  - id: SLV-CON-003
+    name: Cross-Field Dependency
+    description: If A = X, then B must = Y
+    category: consistency
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {condition_column} = {condition_value}
+        AND ({dependent_column} IS NULL OR {dependent_column} != {expected_value})
+      LIMIT 100
+    parameters:
+      condition_column: account_type
+      condition_value: "'PREMIUM'"
+      dependent_column: has_support
+      expected_value: "TRUE"
+    enabled: false
+    tags: [consistency, dependency]
+
+  - id: SLV-CON-004
+    name: Sum Validation
+    description: Detail records sum to expected total
+    category: consistency
+    severity: critical
+    sql_template: |
+      SELECT
+        {group_column},
+        {stored_total_column} AS stored_total,
+        SUM({detail_column}) AS calculated_total,
+        ABS({stored_total_column} - SUM({detail_column})) AS difference
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {group_column}, {stored_total_column}
+      HAVING ABS({stored_total_column} - SUM({detail_column})) > {tolerance}
+      LIMIT 100
+    parameters:
+      group_column: order_id
+      stored_total_column: order_total
+      detail_column: line_item_total
+      tolerance: 0.01
+    enabled: false
+    tags: [consistency, sum, critical]
+
+  - id: SLV-CON-005
+    name: Mutual Exclusivity
+    description: Mutually exclusive fields validation
+    category: consistency
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {field_a} IS NOT NULL AND {field_b} IS NOT NULL
+      LIMIT 100
+    parameters:
+      field_a: individual_customer_id
+      field_b: business_customer_id
+    enabled: false
+    tags: [consistency, exclusive]
+
+  - id: SLV-CON-006
+    name: Address Component Consistency
+    description: City, State, Zip should be geographically consistent
+    category: consistency
+    severity: medium
+    sql_template: |
+      SELECT
+        {zip_column},
+        {city_column},
+        {state_column}
+      FROM `{project}.{dataset}.{table}` t
+      LEFT JOIN `{project}.{geo_dataset}.{geo_table}` g
+        ON t.{zip_column} = g.{geo_zip_column}
+      WHERE t.{zip_column} IS NOT NULL
+        AND (
+          g.{geo_zip_column} IS NULL
+          OR t.{state_column} != g.{geo_state_column}
+        )
+      LIMIT 100
+    parameters:
+      zip_column: postal_code
+      city_column: city
+      state_column: state
+      geo_dataset: reference
+      geo_table: zip_codes
+      geo_zip_column: zip
+      geo_state_column: state
+    enabled: false
+    tags: [consistency, address]
+
+  - id: SLV-CON-007
+    name: Currency Amount Consistency
+    description: Amounts and currency codes are consistent
+    category: consistency
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {amount_column} IS NOT NULL
+        AND {currency_column} IS NULL
+      LIMIT 100
+    parameters:
+      amount_column: transaction_amount
+      currency_column: currency_code
+    enabled: false
+    tags: [consistency, currency]
+
+  # ============================================================================
+  # TEMPORAL VALIDATION (SLV-TMP-*)
+  # ============================================================================
+
+  - id: SLV-TMP-001
+    name: Temporal Ordering
+    description: Event sequence follows logical order
+    category: temporal
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {earlier_event_column} IS NOT NULL
+        AND {later_event_column} IS NOT NULL
+        AND {earlier_event_column} > {later_event_column}
+      LIMIT 100
+    parameters:
+      earlier_event_column: created_at
+      later_event_column: updated_at
+    enabled: false
+    tags: [temporal, ordering]
+
+  - id: SLV-TMP-002
+    name: SCD2 Validity
+    description: Slowly changing dimension dates do not overlap
+    category: temporal
+    severity: critical
+    sql_template: |
+      SELECT
+        a.{business_key} AS business_key,
+        a.{effective_start} AS a_start,
+        a.{effective_end} AS a_end,
+        b.{effective_start} AS b_start,
+        b.{effective_end} AS b_end
+      FROM `{project}.{dataset}.{table}` a
+      INNER JOIN `{project}.{dataset}.{table}` b
+        ON a.{business_key} = b.{business_key}
+        AND a.{surrogate_key} < b.{surrogate_key}
+      WHERE a.{effective_end} > b.{effective_start}
+      LIMIT 100
+    parameters:
+      business_key: customer_id
+      surrogate_key: id
+      effective_start: valid_from
+      effective_end: valid_to
+    enabled: false
+    tags: [temporal, scd2, critical]
+
+  - id: SLV-TMP-003
+    name: Effective Date Logic
+    description: Effective dates are logically valid
+    category: temporal
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {effective_date_column} IS NOT NULL
+        AND (
+          {effective_date_column} > CURRENT_DATE()
+          OR {effective_date_column} < DATE('{min_valid_date}')
+        )
+      LIMIT 100
+    parameters:
+      effective_date_column: effective_date
+      min_valid_date: "2000-01-01"
+    enabled: false
+    tags: [temporal, effective_date]
+
+  - id: SLV-TMP-004
+    name: No Future Dates
+    description: Transaction dates should not be in future
+    category: temporal
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {date_column} IS NOT NULL
+        AND {date_column} > CURRENT_DATE()
+      LIMIT 100
+    parameters:
+      date_column: transaction_date
+    enabled: false
+    tags: [temporal, future]
+
+  - id: SLV-TMP-005
+    name: Timestamp Reasonableness
+    description: Timestamps within reasonable business hours
+    category: temporal
+    severity: low
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {timestamp_column} IS NOT NULL
+        AND (
+          EXTRACT(HOUR FROM {timestamp_column}) < {business_hour_start}
+          OR EXTRACT(HOUR FROM {timestamp_column}) > {business_hour_end}
+        )
+      LIMIT 100
+    parameters:
+      timestamp_column: transaction_timestamp
+      business_hour_start: 6
+      business_hour_end: 22
+    enabled: false
+    tags: [temporal, business_hours]
+
+  # ============================================================================
+  # DEDUPLICATION VALIDATION (SLV-DDP-*)
+  # ============================================================================
+
+  - id: SLV-DDP-001
+    name: Exact Duplicate Removal
+    description: No exact duplicate records exist
+    category: deduplication
+    severity: critical
+    sql_template: |
+      SELECT {all_columns}, COUNT(*) AS duplicate_count
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {all_columns}
+      HAVING COUNT(*) > 1
+      LIMIT 100
+    parameters:
+      all_columns: "*"
+    enabled: false
+    tags: [deduplication, exact, critical]
+
+  - id: SLV-DDP-002
+    name: Merge Rule Validation
+    description: Merged records follow business merge rules
+    category: deduplication
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {merge_flag_column} = TRUE
+        AND {merged_from_column} IS NULL
+      LIMIT 100
+    parameters:
+      merge_flag_column: is_merged
+      merged_from_column: source_record_ids
+    enabled: false
+    tags: [deduplication, merge]
+
+  - id: SLV-DDP-003
+    name: Survivorship Validation
+    description: Correct record selected as survivor
+    category: deduplication
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {is_survivor_column} = TRUE
+        AND {survivorship_criteria_column} IS NULL
+      LIMIT 100
+    parameters:
+      is_survivor_column: is_golden_record
+      survivorship_criteria_column: last_updated
+    enabled: false
+    tags: [deduplication, survivorship]
+
+  # ============================================================================
+  # DATA TRANSFORMATION VALIDATION (SLV-TRN-*)
+  # ============================================================================
+
+  - id: SLV-TRN-001
+    name: Row Count Preservation
+    description: Row count delta is within expected range
+    category: transformation
+    severity: critical
+    sql_template: |
+      SELECT
+        (SELECT COUNT(*) FROM `{project}.{dataset}.{table}`) AS silver_count,
+        (SELECT COUNT(*) FROM `{project}.{source_dataset}.{source_table}`) AS bronze_count,
+        ROUND(
+          ((SELECT COUNT(*) FROM `{project}.{dataset}.{table}`) * 100.0 /
+           NULLIF((SELECT COUNT(*) FROM `{project}.{source_dataset}.{source_table}`), 0)),
+          2
+        ) AS retention_pct
+      FROM (SELECT 1)
+      HAVING retention_pct < {min_retention_pct} OR retention_pct > {max_retention_pct}
+    parameters:
+      source_dataset: bronze
+      source_table: raw_data
+      min_retention_pct: 90
+      max_retention_pct: 110
+    enabled: false
+    tags: [transformation, row_count, critical]
+
+  - id: SLV-TRN-002
+    name: Value Mapping Validation
+    description: Mapped values are correctly transformed
+    category: transformation
+    severity: high
+    sql_template: |
+      SELECT DISTINCT {source_column} AS unmapped_value
+      FROM `{project}.{dataset}.{table}`
+      WHERE {target_column} IS NULL
+        AND {source_column} IS NOT NULL
+      LIMIT 100
+    parameters:
+      source_column: raw_status
+      target_column: normalized_status
+    enabled: false
+    tags: [transformation, mapping]
+
+  - id: SLV-TRN-003
+    name: Aggregation Accuracy
+    description: Aggregated values match source granular data
+    category: transformation
+    severity: critical
+    sql_template: |
+      WITH aggregated AS (
+        SELECT
+          {group_column},
+          SUM({measure_column}) AS aggregated_total
+        FROM `{project}.{source_dataset}.{source_table}`
+        GROUP BY {group_column}
+      )
+      SELECT
+        t.{group_column},
+        t.{stored_aggregate_column} AS stored_value,
+        a.aggregated_total AS calculated_value,
+        ABS(t.{stored_aggregate_column} - a.aggregated_total) AS difference
+      FROM `{project}.{dataset}.{table}` t
+      LEFT JOIN aggregated a ON t.{group_column} = a.{group_column}
+      WHERE ABS(t.{stored_aggregate_column} - a.aggregated_total) > {tolerance}
+      LIMIT 100
+    parameters:
+      group_column: category_id
+      measure_column: amount
+      source_dataset: bronze
+      source_table: transactions
+      stored_aggregate_column: total_amount
+      tolerance: 0.01
+    enabled: false
+    tags: [transformation, aggregation, critical]
+
+  - id: SLV-TRN-004
+    name: Filter Logic Validation
+    description: Filtered records meet filter criteria
+    category: transformation
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE NOT ({expected_filter_condition})
+      LIMIT 100
+    parameters:
+      expected_filter_condition: "status != 'DELETED' AND is_valid = TRUE"
+    enabled: false
+    tags: [transformation, filter]

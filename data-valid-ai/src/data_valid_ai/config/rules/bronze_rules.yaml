@@ -1,129 +1,457 @@
 # Bronze Layer Validation Rules
-# These rules focus on schema consistency, data types, and basic ingestion checks
+# Focus: Schema consistency, ingestion integrity, data freshness, source fidelity
+# Reference: data_validation_rules.md
 
 name: bronze_rules
 layer: bronze
 
 rules:
-  # Schema Validation Rules
+  # ============================================================================
+  # SCHEMA VALIDATION (BRZ-SCH-*)
+  # ============================================================================
+
   - id: BRZ-SCH-001
-    name: Required Columns Present
-    description: All required columns must exist in the table
+    name: Schema Drift Detection
+    description: Detect new, removed, or modified columns compared to expected schema
     category: schema
     severity: critical
     sql_template: |
-      SELECT column_name
-      FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS`
-      WHERE table_name = '{table}'
-    parameters: {}
-    enabled: true
-    tags: [schema, structure]
+      WITH expected AS (
+        SELECT TRIM(col) AS column_name
+        FROM UNNEST(SPLIT('{expected_columns}', ',')) AS col
+        WHERE TRIM(col) != ''
+      ),
+      actual AS (
+        SELECT column_name
+        FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS`
+        WHERE table_name = '{table}'
+      )
+      SELECT 'COLUMN_REMOVED' AS drift_type, e.column_name
+      FROM expected e
+      LEFT JOIN actual a ON e.column_name = a.column_name
+      WHERE a.column_name IS NULL
+      UNION ALL
+      SELECT 'COLUMN_ADDED' AS drift_type, a.column_name
+      FROM actual a
+      LEFT JOIN expected e ON a.column_name = e.column_name
+      WHERE e.column_name IS NULL
+    parameters:
+      expected_columns: ""
+    enabled: false
+    tags: [schema, drift, critical]
 
   - id: BRZ-SCH-002
     name: Data Type Consistency
-    description: Columns have expected data types
+    description: Verify column data types match expected source schema
+    category: schema
+    severity: critical
+    sql_template: |
+      WITH expected_types AS (
+        SELECT
+          TRIM(SPLIT(pair, ':')[OFFSET(0)]) AS column_name,
+          UPPER(TRIM(SPLIT(pair, ':')[OFFSET(1)])) AS expected_type
+        FROM UNNEST(SPLIT('{expected_type_mapping}', ',')) AS pair
+        WHERE TRIM(pair) != '' AND STRPOS(pair, ':') > 0
+      )
+      SELECT
+        a.column_name,
+        e.expected_type,
+        a.data_type AS actual_type
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS` a
+      INNER JOIN expected_types e ON a.column_name = e.column_name
+      WHERE a.table_name = '{table}'
+        AND UPPER(a.data_type) != e.expected_type
+    parameters:
+      expected_type_mapping: ""
+    enabled: false
+    tags: [schema, types, critical]
+
+  - id: BRZ-SCH-003
+    name: Column Order Preservation
+    description: Ensure column order matches source (if order-dependent)
+    category: schema
+    severity: low
+    sql_template: |
+      WITH expected_order AS (
+        SELECT
+          TRIM(col) AS column_name,
+          pos + 1 AS expected_position
+        FROM UNNEST(SPLIT('{expected_column_order}', ',')) AS col WITH OFFSET pos
+        WHERE TRIM(col) != ''
+      ),
+      actual_order AS (
+        SELECT column_name, ordinal_position AS actual_position
+        FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS`
+        WHERE table_name = '{table}'
+      )
+      SELECT
+        e.column_name,
+        e.expected_position,
+        a.actual_position
+      FROM expected_order e
+      INNER JOIN actual_order a ON e.column_name = a.column_name
+      WHERE e.expected_position != a.actual_position
+    parameters:
+      expected_column_order: ""
+    enabled: false
+    tags: [schema, order]
+
+  - id: BRZ-SCH-004
+    name: Nested Structure Validation
+    description: Validate STRUCT/ARRAY field structures are intact
     category: schema
     severity: high
     sql_template: |
-      SELECT column_name, data_type
-      FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS`
-      WHERE table_name = '{table}'
-      AND data_type != '{expected_type}'
+      WITH expected_nested AS (
+        SELECT
+          TRIM(SPLIT(pair, ':')[OFFSET(0)]) AS column_name,
+          UPPER(TRIM(SPLIT(pair, ':')[OFFSET(1)])) AS expected_type_prefix
+        FROM UNNEST(SPLIT('{expected_nested_types}', ',')) AS pair
+        WHERE TRIM(pair) != '' AND STRPOS(pair, ':') > 0
+      )
+      SELECT
+        a.column_name,
+        e.expected_type_prefix AS expected_type,
+        a.data_type AS actual_type
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS` a
+      INNER JOIN expected_nested e ON a.column_name = e.column_name
+      WHERE a.table_name = '{table}'
+        AND NOT STARTS_WITH(UPPER(a.data_type), e.expected_type_prefix)
     parameters:
-      expected_type: STRING
-    enabled: true
-    tags: [schema, types]
+      expected_nested_types: ""
+    enabled: false
+    tags: [schema, nested, struct, array]
 
-  # Ingestion Quality Rules
+  # ============================================================================
+  # INGESTION COMPLETENESS (BRZ-ING-*)
+  # ============================================================================
+
   - id: BRZ-ING-001
-    name: Record Count Non-Zero
-    description: Table should have at least one record
+    name: Row Count Reconciliation
+    description: Compare ingested row count vs source row count
     category: ingestion
     severity: critical
     sql_template: |
-      SELECT COUNT(*) as cnt
+      SELECT COUNT(*) AS row_count
       FROM `{project}.{dataset}.{table}`
+    parameters: {}
     threshold: 1
     threshold_operator: ">="
     enabled: true
-    tags: [ingestion, count]
+    tags: [ingestion, count, critical]
 
   - id: BRZ-ING-002
-    name: Recent Data Check
-    description: Table has data updated within expected window
+    name: File/Partition Completeness
+    description: Verify all expected files/partitions were loaded
+    category: ingestion
+    severity: critical
+    sql_template: |
+      WITH expected AS (
+        SELECT TRIM(p) AS partition_value
+        FROM UNNEST(SPLIT('{expected_partitions}', ',')) AS p
+        WHERE TRIM(p) != ''
+      ),
+      actual AS (
+        SELECT DISTINCT CAST({partition_column} AS STRING) AS partition_value
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT e.partition_value AS missing_partition
+      FROM expected e
+      LEFT JOIN actual a ON e.partition_value = a.partition_value
+      WHERE a.partition_value IS NULL
+    parameters:
+      partition_column: _PARTITIONDATE
+      expected_partitions: ""
+    enabled: false
+    tags: [ingestion, partitions, critical]
+
+  - id: BRZ-ING-003
+    name: Byte Size Validation
+    description: Compare data size against expected thresholds
+    category: ingestion
+    severity: low
+    sql_template: |
+      SELECT total_logical_bytes / (1024 * 1024) AS size_mb
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.TABLE_STORAGE`
+      WHERE table_name = '{table}'
+    parameters: {}
+    threshold: 0
+    threshold_operator: ">="
+    enabled: true
+    tags: [ingestion, size]
+
+  - id: BRZ-ING-004
+    name: Null Row Detection
+    description: Identify completely null/empty rows
     category: ingestion
     severity: high
     sql_template: |
-      SELECT MAX({timestamp_column}) as latest
+      SELECT 
       FROM `{project}.{dataset}.{table}`
-    parameters:
-      timestamp_column: _ingestion_timestamp
-    enabled: true
-    tags: [ingestion, freshness]
-
-  # Data Type Rules
-  - id: BRZ-TYP-001
-    name: String Length Check
-    description: String fields are within expected length
-    category: data_type
-    severity: medium
-    sql_template: |
-      SELECT *
-      FROM `{project}.{dataset}.{table}`
-      WHERE LENGTH({column}) > {max_length}
+      WHERE {all_columns_null_check}
       LIMIT 100
     parameters:
-      column: id
-      max_length: 50
-    enabled: true
-    tags: [type, string]
+      all_columns_null_check: "FALSE"
+    enabled: false
+    tags: [ingestion, nulls]
 
-  - id: BRZ-TYP-002
-    name: Numeric Overflow Check
-    description: Numeric values don't overflow expected precision
-    category: data_type
+  - id: BRZ-ING-005
+    name: Ingestion Timestamp Presence
+    description: Ensure metadata columns (_ingestion_time, _source_file) are populated
+    category: ingestion
     severity: high
     sql_template: |
-      SELECT *
+      SELECT COUNT(*) AS missing_metadata_count
       FROM `{project}.{dataset}.{table}`
-      WHERE {column} IS NOT NULL
-      AND SAFE_CAST({column} AS INT64) IS NULL
-      LIMIT 100
+      WHERE {metadata_column} IS NULL
     parameters:
-      column: quantity
+      metadata_column: _ingest_timestamp
+    threshold: 0
+    threshold_operator: "=="
     enabled: true
-    tags: [type, numeric]
+    tags: [ingestion, metadata]
 
-  # Deduplication Check
-  - id: BRZ-DUP-001
-    name: Raw Duplicate Detection
-    description: Detect duplicate source records before processing
-    category: duplicates
-    severity: medium
-    sql_template: |
-      SELECT {key_columns}, COUNT(*) as cnt
-      FROM `{project}.{dataset}.{table}`
-      GROUP BY {key_columns}
-      HAVING COUNT(*) > 1
-      LIMIT 100
-    parameters:
-      key_columns: source_id
-    enabled: true
-    tags: [duplicates, ingestion]
+  # ============================================================================
+  # DATA FRESHNESS (BRZ-FRS-*)
+  # ============================================================================
 
-  # Null Handling
-  - id: BRZ-NUL-001
-    name: Essential Field Null Check
-    description: Essential ingestion fields are not null
-    category: nulls
+  - id: BRZ-FRS-001
+    name: Staleness Check
+    description: Data should not be older than SLA threshold
+    category: freshness
     severity: critical
     sql_template: |
-      SELECT COUNT(*) as null_count
+      SELECT TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), MAX({timestamp_column}), HOUR) AS hours_stale
       FROM `{project}.{dataset}.{table}`
-      WHERE {column} IS NULL
     parameters:
-      column: source_id
-    threshold: 0
+      timestamp_column: _ingest_timestamp
+    threshold: 24
     threshold_operator: "<="
     enabled: true
-    tags: [nulls, critical]
+    tags: [freshness, sla, critical]
+
+  - id: BRZ-FRS-002
+    name: Expected Arrival Time
+    description: Data should arrive within expected window
+    category: freshness
+    severity: high
+    sql_template: |
+      SELECT
+        MAX({timestamp_column}) AS latest_arrival,
+        TIMESTAMP('{expected_arrival_time}') AS expected_by,
+        TIMESTAMP_DIFF(MAX({timestamp_column}), TIMESTAMP('{expected_arrival_time}'), MINUTE) AS minutes_late
+      FROM `{project}.{dataset}.{table}`
+      WHERE DATE({timestamp_column}) = CURRENT_DATE()
+      HAVING MAX({timestamp_column}) > TIMESTAMP('{expected_arrival_time}')
+    parameters:
+      timestamp_column: _ingest_timestamp
+      expected_arrival_time: "1970-01-01 06:00:00 UTC"
+    enabled: false
+    tags: [freshness, sla]
+
+  - id: BRZ-FRS-003
+    name: Incremental Load Gaps
+    description: Detect missing time intervals in incremental loads
+    category: freshness
+    severity: critical
+    sql_template: |
+      WITH daily_loads AS (
+        SELECT
+          DATE({timestamp_column}) AS load_date,
+          LAG(DATE({timestamp_column})) OVER (ORDER BY DATE({timestamp_column})) AS prev_date
+        FROM `{project}.{dataset}.{table}`
+        GROUP BY DATE({timestamp_column})
+      )
+      SELECT
+        prev_date AS gap_start,
+        load_date AS gap_end,
+        DATE_DIFF(load_date, prev_date, DAY) AS gap_days
+      FROM daily_loads
+      WHERE prev_date IS NOT NULL
+        AND DATE_DIFF(load_date, prev_date, DAY) > {max_gap_days}
+    parameters:
+      timestamp_column: _ingest_timestamp
+      max_gap_days: 1
+    enabled: true
+    tags: [freshness, gaps, critical]
+
+  - id: BRZ-FRS-004
+    name: Duplicate Batch Detection
+    description: Identify if same batch was loaded multiple times
+    category: freshness
+    severity: high
+    sql_template: |
+      SELECT
+        {batch_id_column},
+        COUNT(DISTINCT {timestamp_column}) AS distinct_load_times
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {batch_id_column}
+      HAVING COUNT(DISTINCT {timestamp_column}) > 1
+      LIMIT 100
+    parameters:
+      batch_id_column: batch_id
+      timestamp_column: _ingest_timestamp
+    enabled: false
+    tags: [freshness, duplicates]
+
+  # ============================================================================
+  # SOURCE FIDELITY (BRZ-SRC-*)
+  # ============================================================================
+
+  - id: BRZ-SRC-001
+    name: Checksum Validation
+    description: Verify file/record checksums match source
+    category: source_fidelity
+    severity: critical
+    sql_template: |
+      SELECT
+        {record_id_column},
+        {checksum_column} AS stored_checksum,
+        TO_HEX(MD5({checksum_input})) AS calculated_checksum
+      FROM `{project}.{dataset}.{table}`
+      WHERE {checksum_column} IS NOT NULL
+        AND {checksum_column} != TO_HEX(MD5({checksum_input}))
+      LIMIT 100
+    parameters:
+      record_id_column: id
+      checksum_column: source_checksum
+      checksum_input: "COALESCE(CAST(col1 AS STRING), '')"
+    enabled: false
+    tags: [source, checksum, critical]
+
+  - id: BRZ-SRC-002
+    name: Encoding Validation
+    description: Ensure character encoding is preserved (UTF-8, etc.)
+    category: source_fidelity
+    severity: high
+    sql_template: |
+      SELECT
+        {record_id_column},
+        {text_column},
+        'Invalid UTF-8 or replacement character detected' AS issue
+      FROM `{project}.{dataset}.{table}`
+      WHERE REGEXP_CONTAINS(CAST({text_column} AS STRING), r'\uFFFD')
+      LIMIT 100
+    parameters:
+      record_id_column: id
+      text_column: description
+    enabled: false
+    tags: [source, encoding]
+
+  - id: BRZ-SRC-003
+    name: Special Character Preservation
+    description: Verify special characters were not corrupted
+    category: source_fidelity
+    severity: medium
+    sql_template: |
+      SELECT
+        {record_id_column},
+        {text_column},
+        'Possible character corruption detected' AS issue
+      FROM `{project}.{dataset}.{table}`
+      WHERE REGEXP_CONTAINS(CAST({text_column} AS STRING), r'\?{3,}')
+         OR REGEXP_CONTAINS(CAST({text_column} AS STRING), r'&#\d+;')
+      LIMIT 100
+    parameters:
+      record_id_column: id
+      text_column: description
+    enabled: false
+    tags: [source, encoding]
+
+  - id: BRZ-SRC-004
+    name: Truncation Detection
+    description: Detect if string fields were truncated during load
+    category: source_fidelity
+    severity: high
+    sql_template: |
+      SELECT
+        {record_id_column},
+        {text_column},
+        LENGTH({text_column}) AS actual_length,
+        {expected_max_length} AS max_allowed
+      FROM `{project}.{dataset}.{table}`
+      WHERE LENGTH({text_column}) = {expected_max_length}
+      LIMIT 100
+    parameters:
+      record_id_column: id
+      text_column: description
+      expected_max_length: 255
+    enabled: false
+    tags: [source, truncation]
+
+  # ============================================================================
+  # METADATA VALIDATION (BRZ-META-*)
+  # ============================================================================
+
+  - id: BRZ-META-001
+    name: Source System Identifier
+    description: Validate source_system column is populated
+    category: metadata
+    severity: high
+    sql_template: |
+      SELECT COUNT(*) AS missing_source_system_count
+      FROM `{project}.{dataset}.{table}`
+      WHERE {source_system_column} IS NULL
+         OR TRIM(CAST({source_system_column} AS STRING)) = ''
+    parameters:
+      source_system_column: source_system
+    threshold: 0
+    threshold_operator: "=="
+    enabled: false
+    tags: [metadata, source]
+
+  - id: BRZ-META-002
+    name: Load Timestamp Accuracy
+    description: Ensure load_timestamp is within expected range
+    category: metadata
+    severity: medium
+    sql_template: |
+      SELECT
+        {record_id_column},
+        {load_timestamp_column},
+        'Timestamp out of valid range' AS issue
+      FROM `{project}.{dataset}.{table}`
+      WHERE {load_timestamp_column} < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {max_age_days} DAY)
+         OR {load_timestamp_column} > CURRENT_TIMESTAMP()
+      LIMIT 100
+    parameters:
+      record_id_column: id
+      load_timestamp_column: _ingest_timestamp
+      max_age_days: 7
+    enabled: true
+    tags: [metadata, timestamp]
+
+  - id: BRZ-META-003
+    name: File Name Pattern
+    description: Source file names match expected pattern
+    category: metadata
+    severity: medium
+    sql_template: |
+      SELECT DISTINCT {source_file_column} AS invalid_filename
+      FROM `{project}.{dataset}.{table}`
+      WHERE NOT REGEXP_CONTAINS(CAST({source_file_column} AS STRING), r'{expected_pattern}')
+      LIMIT 100
+    parameters:
+      source_file_column: _source_file
+      expected_pattern: ".*"
+    enabled: false
+    tags: [metadata, filename]
+
+  - id: BRZ-META-004
+    name: Batch ID Uniqueness
+    description: Each batch has a unique identifier
+    category: metadata
+    severity: high
+    sql_template: |
+      SELECT
+        {batch_id_column},
+        COUNT(DISTINCT DATE({timestamp_column})) AS load_dates
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {batch_id_column}
+      HAVING COUNT(DISTINCT DATE({timestamp_column})) > 1
+      LIMIT 100
+    parameters:
+      batch_id_column: batch_id
+      timestamp_column: _ingest_timestamp
+    enabled: false
+    tags: [metadata, batch]

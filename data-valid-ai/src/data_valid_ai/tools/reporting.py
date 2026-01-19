@@ -46,7 +46,7 @@ def _generate_markdown_report(result: ValidationResult) -> str:
         "error": "💥",
     }
     emoji = status_emoji.get(result.status.value, "❓")
-    
+
     lines = [
         f"# Validation Report",
         "",
@@ -54,6 +54,17 @@ def _generate_markdown_report(result: ValidationResult) -> str:
         f"**Table**: `{result.table}`",
         f"**Layer**: {result.layer}",
         f"**Run ID**: `{result.run_id}`",
+    ]
+
+    # Add grain info if detected
+    grain = result.metadata.get("grain_analysis")
+    if grain and grain.get("grain_columns"):
+        grain_cols = ", ".join(grain["grain_columns"])
+        grain_type = grain.get("grain_type", "unknown")
+        confidence = grain.get("overall_confidence", "unknown")
+        lines.append(f"**Grain**: `[{grain_cols}]` ({grain_type}, {confidence})")
+
+    lines.extend([
         "",
         "## Summary",
         "",
@@ -63,7 +74,7 @@ def _generate_markdown_report(result: ValidationResult) -> str:
         f"| Rules Passed | {result.rules_passed} |",
         f"| Rules Failed | {result.rules_failed} |",
         f"| Pass Rate | {result.pass_rate:.1f}% |",
-    ]
+    ])
     
     if result.duration_seconds:
         lines.append(f"| Duration | {result.duration_seconds:.2f}s |")
@@ -168,6 +179,19 @@ def _generate_slack_blocks(result: ValidationResult) -> str:
     }
     emoji = status_emoji.get(result.status.value, "❓")
     
+    # Build fields with grain info if available
+    fields = [
+        {"type": "mrkdwn", "text": f"*Layer:* {result.layer}"},
+        {"type": "mrkdwn", "text": f"*Pass Rate:* {result.pass_rate:.1f}%"},
+        {"type": "mrkdwn", "text": f"*Rules:* {result.rules_passed}/{result.rules_executed}"},
+        {"type": "mrkdwn", "text": f"*Violations:* {len(result.violations)}"},
+    ]
+
+    grain = result.metadata.get("grain_analysis")
+    if grain and grain.get("grain_columns"):
+        grain_cols = ", ".join(grain["grain_columns"])
+        fields.append({"type": "mrkdwn", "text": f"*Grain:* [{grain_cols}]"})
+
     blocks: list[dict[str, Any]] = [
         {
             "type": "header",
@@ -178,15 +202,10 @@ def _generate_slack_blocks(result: ValidationResult) -> str:
         },
         {
             "type": "section",
-            "fields": [
-                {"type": "mrkdwn", "text": f"*Layer:* {result.layer}"},
-                {"type": "mrkdwn", "text": f"*Pass Rate:* {result.pass_rate:.1f}%"},
-                {"type": "mrkdwn", "text": f"*Rules:* {result.rules_passed}/{result.rules_executed}"},
-                {"type": "mrkdwn", "text": f"*Violations:* {len(result.violations)}"},
-            ]
+            "fields": fields,
         },
     ]
-    
+
     # Add violations (up to 5)
     for v in result.violations[:5]:
         blocks.append(v.to_slack_block())

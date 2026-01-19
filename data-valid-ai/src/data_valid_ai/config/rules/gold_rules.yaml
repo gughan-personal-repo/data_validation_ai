@@ -1,156 +1,1300 @@
 # Gold Layer Validation Rules
-# These rules focus on business logic, aggregation accuracy, and reporting readiness
+# Focus: Business logic, aggregation accuracy, dimensional integrity, reporting readiness
+# Reference: data_validation_rules.md
 
 name: gold_rules
 layer: gold
 
 rules:
-  # Aggregation Accuracy Rules
+  # ============================================================================
+  # BUSINESS RULE VALIDATION (GLD-BUS-*)
+  # ============================================================================
+
+  - id: GLD-BUS-001
+    name: KPI Calculation Accuracy
+    description: KPIs calculated correctly per business definitions
+    category: business_rule
+    severity: critical
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {kpi_column} IS NOT NULL
+        AND ABS({kpi_column} - ({kpi_calculation})) > {tolerance}
+      LIMIT 100
+    parameters:
+      kpi_column: conversion_rate
+      kpi_calculation: "(conversions * 100.0 / NULLIF(impressions, 0))"
+      tolerance: 0.01
+    enabled: false
+    tags: [business, kpi, critical]
+
+  - id: GLD-BUS-002
+    name: Business Threshold Compliance
+    description: Values within expected business thresholds
+    category: business_rule
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {metric_column} IS NOT NULL
+        AND ({metric_column} < {min_threshold} OR {metric_column} > {max_threshold})
+      LIMIT 100
+    parameters:
+      metric_column: profit_margin
+      min_threshold: -100
+      max_threshold: 100
+    enabled: true
+    tags: [business, threshold]
+
+  - id: GLD-BUS-003
+    name: Business Exception Detection
+    description: Flag records violating business rules
+    category: business_rule
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {exception_condition}
+      LIMIT 100
+    parameters:
+      exception_condition: "revenue > 0 AND quantity <= 0"
+    enabled: false
+    tags: [business, exception]
+
+  - id: GLD-BUS-004
+    name: Segment Classification
+    description: Records correctly classified into segments
+    category: business_rule
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {segment_column} IS NULL
+         OR {segment_column} NOT IN ({valid_segments})
+      LIMIT 100
+    parameters:
+      segment_column: customer_segment
+      valid_segments: "'ENTERPRISE', 'MID_MARKET', 'SMB', 'CONSUMER'"
+    enabled: false
+    tags: [business, segment]
+
+  - id: GLD-BUS-005
+    name: Pricing Rule Compliance
+    description: Prices follow business pricing rules
+    category: business_rule
+    severity: critical
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {price_column} IS NOT NULL
+        AND NOT ({pricing_rule})
+      LIMIT 100
+    parameters:
+      price_column: unit_price
+      pricing_rule: "unit_price > 0 AND unit_price <= list_price"
+    enabled: false
+    tags: [business, pricing, critical]
+
+  - id: GLD-BUS-006
+    name: Discount Validation
+    description: Discounts within allowed ranges
+    category: business_rule
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {discount_column} IS NOT NULL
+        AND ({discount_column} < {min_discount} OR {discount_column} > {max_discount})
+      LIMIT 100
+    parameters:
+      discount_column: discount_pct
+      min_discount: 0
+      max_discount: 50
+    enabled: false
+    tags: [business, discount]
+
+  - id: GLD-BUS-007
+    name: Tax Calculation Validation
+    description: Tax amounts calculated correctly
+    category: business_rule
+    severity: critical
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {tax_column} IS NOT NULL
+        AND ABS({tax_column} - ({tax_calculation})) > {tolerance}
+      LIMIT 100
+    parameters:
+      tax_column: tax_amount
+      tax_calculation: "subtotal * tax_rate"
+      tolerance: 0.01
+    enabled: false
+    tags: [business, tax, critical]
+
+  # ============================================================================
+  # AGGREGATION VALIDATION (GLD-AGG-*)
+  # ============================================================================
+
   - id: GLD-AGG-001
-    name: Sum Reconciliation
-    description: Sum of metric matches expected total from silver layer
+    name: Sum/Total Reconciliation
+    description: Aggregated totals match Silver layer granular data
     category: aggregation
     severity: critical
     sql_template: |
-      WITH gold_sum AS (
-        SELECT SUM({metric_column}) as total
-        FROM `{project}.{dataset}.{table}`
-      ),
-      silver_sum AS (
-        SELECT SUM({metric_column}) as total
+      WITH silver_totals AS (
+        SELECT SUM({metric_column}) AS silver_total
         FROM `{project}.{silver_dataset}.{silver_table}`
+      ),
+      gold_totals AS (
+        SELECT SUM({metric_column}) AS gold_total
+        FROM `{project}.{dataset}.{table}`
       )
-      SELECT 
-        gold_sum.total as gold_total,
-        silver_sum.total as silver_total,
-        ABS(gold_sum.total - silver_sum.total) as difference
-      FROM gold_sum, silver_sum
-      WHERE ABS(gold_sum.total - silver_sum.total) > {tolerance}
+      SELECT
+        silver_total,
+        gold_total,
+        ABS(silver_total - gold_total) AS difference
+      FROM silver_totals, gold_totals
+      WHERE ABS(silver_total - gold_total) > {tolerance}
     parameters:
       metric_column: amount
       silver_dataset: silver
       silver_table: transactions
       tolerance: 0.01
     enabled: true
-    tags: [aggregation, reconciliation]
+    tags: [aggregation, reconciliation, critical]
 
   - id: GLD-AGG-002
-    name: Count Reconciliation
-    description: Row counts align with silver layer (with expected reduction)
+    name: Count Accuracy
+    description: Record counts match expected aggregation
+    category: aggregation
+    severity: critical
+    sql_template: |
+      WITH silver_count AS (
+        SELECT COUNT(*) AS cnt FROM `{project}.{silver_dataset}.{silver_table}`
+      ),
+      gold_count AS (
+        SELECT SUM({count_column}) AS cnt FROM `{project}.{dataset}.{table}`
+      )
+      SELECT
+        silver_count.cnt AS silver_records,
+        gold_count.cnt AS gold_aggregated_count,
+        ABS(silver_count.cnt - gold_count.cnt) AS difference
+      FROM silver_count, gold_count
+      WHERE silver_count.cnt != gold_count.cnt
+    parameters:
+      count_column: record_count
+      silver_dataset: silver
+      silver_table: transactions
+    enabled: false
+    tags: [aggregation, count, critical]
+
+  - id: GLD-AGG-003
+    name: Average/Mean Validation
+    description: Calculated averages are mathematically correct
     category: aggregation
     severity: high
     sql_template: |
-      SELECT 
-        (SELECT COUNT(*) FROM `{project}.{dataset}.{table}`) as gold_count,
-        (SELECT COUNT(*) FROM `{project}.{silver_dataset}.{silver_table}`) as silver_count
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {avg_column} IS NOT NULL
+        AND {count_column} > 0
+        AND ABS({avg_column} - ({sum_column} / {count_column})) > {tolerance}
+      LIMIT 100
     parameters:
+      avg_column: avg_order_value
+      sum_column: total_revenue
+      count_column: order_count
+      tolerance: 0.01
+    enabled: false
+    tags: [aggregation, average]
+
+  - id: GLD-AGG-004
+    name: Min/Max Validation
+    description: Min/Max values are accurate
+    category: aggregation
+    severity: high
+    sql_template: |
+      WITH source_stats AS (
+        SELECT
+          {group_column},
+          MIN({value_column}) AS actual_min,
+          MAX({value_column}) AS actual_max
+        FROM `{project}.{silver_dataset}.{silver_table}`
+        GROUP BY {group_column}
+      )
+      SELECT
+        g.{group_column},
+        g.{min_column} AS stored_min,
+        s.actual_min,
+        g.{max_column} AS stored_max,
+        s.actual_max
+      FROM `{project}.{dataset}.{table}` g
+      INNER JOIN source_stats s ON g.{group_column} = s.{group_column}
+      WHERE g.{min_column} != s.actual_min OR g.{max_column} != s.actual_max
+      LIMIT 100
+    parameters:
+      group_column: category_id
+      value_column: price
+      min_column: min_price
+      max_column: max_price
+      silver_dataset: silver
+      silver_table: products
+    enabled: false
+    tags: [aggregation, min_max]
+
+  - id: GLD-AGG-005
+    name: Distinct Count Validation
+    description: Distinct counts are accurate
+    category: aggregation
+    severity: high
+    sql_template: |
+      WITH source_distinct AS (
+        SELECT
+          {group_column},
+          COUNT(DISTINCT {count_column}) AS actual_distinct
+        FROM `{project}.{silver_dataset}.{silver_table}`
+        GROUP BY {group_column}
+      )
+      SELECT
+        g.{group_column},
+        g.{distinct_column} AS stored_distinct,
+        s.actual_distinct
+      FROM `{project}.{dataset}.{table}` g
+      INNER JOIN source_distinct s ON g.{group_column} = s.{group_column}
+      WHERE g.{distinct_column} != s.actual_distinct
+      LIMIT 100
+    parameters:
+      group_column: region
+      count_column: customer_id
+      distinct_column: unique_customers
+      silver_dataset: silver
+      silver_table: orders
+    enabled: false
+    tags: [aggregation, distinct]
+
+  - id: GLD-AGG-006
+    name: Weighted Average Validation
+    description: Weighted calculations are correct
+    category: aggregation
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {weighted_avg_column} IS NOT NULL
+        AND {weight_sum_column} > 0
+        AND ABS({weighted_avg_column} - ({weighted_sum_column} / {weight_sum_column})) > {tolerance}
+      LIMIT 100
+    parameters:
+      weighted_avg_column: weighted_avg_price
+      weighted_sum_column: weighted_price_sum
+      weight_sum_column: total_quantity
+      tolerance: 0.01
+    enabled: false
+    tags: [aggregation, weighted]
+
+  - id: GLD-AGG-007
+    name: Percentage Distribution
+    description: Percentages sum to 100% where expected
+    category: aggregation
+    severity: high
+    sql_template: |
+      SELECT
+        {group_column},
+        SUM({percentage_column}) AS total_pct,
+        ABS(SUM({percentage_column}) - 100) AS deviation
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {group_column}
+      HAVING ABS(SUM({percentage_column}) - 100) > {tolerance}
+      LIMIT 100
+    parameters:
+      group_column: report_date
+      percentage_column: segment_pct
+      tolerance: 0.1
+    enabled: false
+    tags: [aggregation, percentage]
+
+  - id: GLD-AGG-008
+    name: Running Total Validation
+    description: Cumulative/running totals are accurate
+    category: aggregation
+    severity: high
+    sql_template: |
+      WITH calculated_running AS (
+        SELECT
+          {order_column},
+          {value_column},
+          SUM({value_column}) OVER (ORDER BY {order_column}) AS calculated_running_total
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT *
+      FROM calculated_running c
+      INNER JOIN `{project}.{dataset}.{table}` t
+        ON c.{order_column} = t.{order_column}
+      WHERE ABS(t.{running_total_column} - c.calculated_running_total) > {tolerance}
+      LIMIT 100
+    parameters:
+      order_column: report_date
+      value_column: daily_revenue
+      running_total_column: ytd_revenue
+      tolerance: 0.01
+    enabled: false
+    tags: [aggregation, running_total]
+
+  # ============================================================================
+  # DIMENSIONAL INTEGRITY (GLD-DIM-*)
+  # ============================================================================
+
+  - id: GLD-DIM-001
+    name: Dimension Coverage
+    description: All facts have valid dimension references
+    category: dimensional
+    severity: critical
+    sql_template: |
+      SELECT f.{fk_column}, COUNT(*) AS orphan_count
+      FROM `{project}.{dataset}.{table}` f
+      LEFT JOIN `{project}.{dim_dataset}.{dim_table}` d
+        ON f.{fk_column} = d.{dim_pk_column}
+      WHERE f.{fk_column} IS NOT NULL
+        AND d.{dim_pk_column} IS NULL
+      GROUP BY f.{fk_column}
+      LIMIT 100
+    parameters:
+      fk_column: product_id
+      dim_dataset: gold
+      dim_table: dim_product
+      dim_pk_column: product_id
+    enabled: true
+    tags: [dimensional, coverage, critical]
+
+  - id: GLD-DIM-002
+    name: Dimension Hierarchy Validity
+    description: Hierarchies roll up correctly
+    category: dimensional
+    severity: critical
+    sql_template: |
+      SELECT
+        {child_level},
+        COUNT(DISTINCT {parent_level}) AS parent_count
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {child_level}
+      HAVING COUNT(DISTINCT {parent_level}) > 1
+      LIMIT 100
+    parameters:
+      child_level: sub_category
+      parent_level: category
+    enabled: false
+    tags: [dimensional, hierarchy, critical]
+
+  - id: GLD-DIM-003
+    name: Conformed Dimension Consistency
+    description: Conformed dimensions match across fact tables
+    category: dimensional
+    severity: critical
+    sql_template: |
+      SELECT
+        f1.{dim_key} AS key_in_fact1,
+        d1.{attribute} AS attr_in_fact1,
+        d2.{attribute} AS attr_in_dim
+      FROM `{project}.{dataset}.{fact_table_1}` f1
+      INNER JOIN `{project}.{dataset}.{dim_table}` d1
+        ON f1.{dim_key} = d1.{dim_pk}
+      INNER JOIN `{project}.{reference_dataset}.{reference_dim}` d2
+        ON f1.{dim_key} = d2.{dim_pk}
+      WHERE d1.{attribute} != d2.{attribute}
+      LIMIT 100
+    parameters:
+      dim_key: customer_id
+      attribute: customer_name
+      fact_table_1: fact_sales
+      dim_table: dim_customer
+      dim_pk: customer_id
+      reference_dataset: conformed
+      reference_dim: dim_customer_master
+    enabled: false
+    tags: [dimensional, conformed, critical]
+
+  - id: GLD-DIM-004
+    name: Junk Dimension Validity
+    description: Junk dimension combinations are valid
+    category: dimensional
+    severity: medium
+    sql_template: |
+      SELECT f.{junk_key}, COUNT(*) AS invalid_count
+      FROM `{project}.{dataset}.{table}` f
+      LEFT JOIN `{project}.{dim_dataset}.{junk_dim_table}` j
+        ON f.{junk_key} = j.{junk_pk}
+      WHERE f.{junk_key} IS NOT NULL
+        AND j.{junk_pk} IS NULL
+      GROUP BY f.{junk_key}
+      LIMIT 100
+    parameters:
+      junk_key: flag_key
+      dim_dataset: gold
+      junk_dim_table: dim_flags
+      junk_pk: flag_key
+    enabled: false
+    tags: [dimensional, junk]
+
+  - id: GLD-DIM-005
+    name: Date Dimension Coverage
+    description: All dates in facts exist in date dimension
+    category: dimensional
+    severity: critical
+    sql_template: |
+      SELECT DISTINCT f.{date_column} AS missing_date
+      FROM `{project}.{dataset}.{table}` f
+      LEFT JOIN `{project}.{dim_dataset}.{date_dim}` d
+        ON f.{date_column} = d.{date_pk}
+      WHERE f.{date_column} IS NOT NULL
+        AND d.{date_pk} IS NULL
+      LIMIT 100
+    parameters:
+      date_column: transaction_date
+      dim_dataset: gold
+      date_dim: dim_date
+      date_pk: date_key
+    enabled: false
+    tags: [dimensional, date, critical]
+
+  - id: GLD-DIM-006
+    name: Slowly Changing Dimension Accuracy
+    description: SCD attributes tracked correctly
+    category: dimensional
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {is_current_column} = TRUE
+        AND {effective_end_column} IS NOT NULL
+        AND {effective_end_column} < CURRENT_DATE()
+      LIMIT 100
+    parameters:
+      is_current_column: is_current
+      effective_end_column: valid_to
+    enabled: false
+    tags: [dimensional, scd]
+
+  # ============================================================================
+  # FACT TABLE VALIDATION (GLD-FCT-*)
+  # ============================================================================
+
+  - id: GLD-FCT-001
+    name: Measure Reasonableness
+    description: Fact measures within expected ranges
+    category: fact_table
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {measure_column} IS NOT NULL
+        AND ({measure_column} < {min_value} OR {measure_column} > {max_value})
+      LIMIT 100
+    parameters:
+      measure_column: quantity
+      min_value: 0
+      max_value: 10000
+    enabled: true
+    tags: [fact, measure]
+
+  - id: GLD-FCT-002
+    name: Grain Consistency
+    description: Each row represents expected grain
+    category: fact_table
+    severity: critical
+    sql_template: |
+      SELECT {grain_columns}, COUNT(*) AS duplicate_count
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {grain_columns}
+      HAVING COUNT(*) > 1
+      LIMIT 100
+    parameters:
+      grain_columns: "date_key, product_key, customer_key, transaction_id"
+    enabled: true
+    tags: [fact, grain, critical]
+
+  - id: GLD-FCT-003
+    name: Additive Measure Validation
+    description: Additive measures aggregate correctly
+    category: fact_table
+    severity: critical
+    sql_template: |
+      WITH detail_sum AS (
+        SELECT SUM({additive_measure}) AS detail_total
+        FROM `{project}.{detail_dataset}.{detail_table}`
+      ),
+      summary_sum AS (
+        SELECT SUM({additive_measure}) AS summary_total
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT
+        detail_total,
+        summary_total,
+        ABS(detail_total - summary_total) AS difference
+      FROM detail_sum, summary_sum
+      WHERE ABS(detail_total - summary_total) > {tolerance}
+    parameters:
+      additive_measure: revenue
+      detail_dataset: silver
+      detail_table: order_lines
+      tolerance: 0.01
+    enabled: false
+    tags: [fact, additive, critical]
+
+  - id: GLD-FCT-004
+    name: Semi-Additive Measure Validation
+    description: Semi-additive measures handled correctly (point-in-time)
+    category: fact_table
+    severity: high
+    sql_template: |
+      SELECT
+        {date_column},
+        {account_column},
+        COUNT(*) AS records_per_day
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {date_column}, {account_column}
+      HAVING COUNT(*) > 1
+      LIMIT 100
+    parameters:
+      date_column: snapshot_date
+      account_column: account_id
+    enabled: false
+    tags: [fact, semi_additive]
+
+  - id: GLD-FCT-005
+    name: Non-Additive Measure Validation
+    description: Non-additive measures (ratios) calculated correctly
+    category: fact_table
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {denominator_column} > 0
+        AND ABS({ratio_column} - ({numerator_column} / {denominator_column})) > {tolerance}
+      LIMIT 100
+    parameters:
+      ratio_column: conversion_rate
+      numerator_column: conversions
+      denominator_column: visits
+      tolerance: 0.0001
+    enabled: false
+    tags: [fact, non_additive, ratio]
+
+  - id: GLD-FCT-006
+    name: Factless Fact Validation
+    description: Events/coverage facts properly captured
+    category: fact_table
+    severity: medium
+    sql_template: |
+      SELECT
+        {event_date_column},
+        COUNT(*) AS event_count
+      FROM `{project}.{dataset}.{table}`
+      WHERE {event_date_column} IS NOT NULL
+      GROUP BY {event_date_column}
+      HAVING COUNT(*) = 0
+    parameters:
+      event_date_column: event_date
+    enabled: false
+    tags: [fact, factless]
+
+  # ============================================================================
+  # TIME-SERIES VALIDATION (GLD-TIM-*)
+  # ============================================================================
+
+  - id: GLD-TIM-001
+    name: Period-Over-Period Reasonableness
+    description: Values do not change unreasonably vs prior period
+    category: time_series
+    severity: high
+    sql_template: |
+      WITH period_comparison AS (
+        SELECT
+          {date_column},
+          {metric_column},
+          LAG({metric_column}) OVER (ORDER BY {date_column}) AS prev_value
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT
+        {date_column},
+        {metric_column} AS current_value,
+        prev_value,
+        ROUND(({metric_column} - prev_value) * 100.0 / NULLIF(prev_value, 0), 2) AS pct_change
+      FROM period_comparison
+      WHERE prev_value IS NOT NULL
+        AND prev_value != 0
+        AND ABS(({metric_column} - prev_value) * 100.0 / prev_value) > {max_variance_pct}
+      LIMIT 100
+    parameters:
+      date_column: report_date
+      metric_column: daily_revenue
+      max_variance_pct: 50
+    enabled: false
+    tags: [time_series, variance]
+
+  - id: GLD-TIM-002
+    name: Seasonality Validation
+    description: Values align with expected seasonal patterns
+    category: time_series
+    severity: medium
+    sql_template: |
+      WITH monthly_avg AS (
+        SELECT
+          EXTRACT(MONTH FROM {date_column}) AS month,
+          AVG({metric_column}) AS avg_value
+        FROM `{project}.{dataset}.{table}`
+        WHERE {date_column} >= DATE_SUB(CURRENT_DATE(), INTERVAL 2 YEAR)
+        GROUP BY EXTRACT(MONTH FROM {date_column})
+      )
+      SELECT
+        t.*,
+        m.avg_value AS historical_monthly_avg,
+        ROUND((t.{metric_column} - m.avg_value) * 100.0 / NULLIF(m.avg_value, 0), 2) AS deviation_pct
+      FROM `{project}.{dataset}.{table}` t
+      INNER JOIN monthly_avg m ON EXTRACT(MONTH FROM t.{date_column}) = m.month
+      WHERE ABS((t.{metric_column} - m.avg_value) * 100.0 / NULLIF(m.avg_value, 0)) > {max_deviation_pct}
+      LIMIT 100
+    parameters:
+      date_column: report_date
+      metric_column: revenue
+      max_deviation_pct: 100
+    enabled: false
+    tags: [time_series, seasonality]
+
+  - id: GLD-TIM-003
+    name: Trend Anomaly Detection
+    description: Detect unexpected trend breaks
+    category: time_series
+    severity: high
+    sql_template: |
+      WITH rolling_stats AS (
+        SELECT
+          {date_column},
+          {metric_column},
+          AVG({metric_column}) OVER (ORDER BY {date_column} ROWS BETWEEN {window_size} PRECEDING AND 1 PRECEDING) AS rolling_avg,
+          STDDEV({metric_column}) OVER (ORDER BY {date_column} ROWS BETWEEN {window_size} PRECEDING AND 1 PRECEDING) AS rolling_stddev
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT *
+      FROM rolling_stats
+      WHERE rolling_avg IS NOT NULL
+        AND rolling_stddev > 0
+        AND ABS({metric_column} - rolling_avg) > {num_stddev} * rolling_stddev
+      LIMIT 100
+    parameters:
+      date_column: report_date
+      metric_column: daily_revenue
+      window_size: 7
+      num_stddev: 3
+    enabled: false
+    tags: [time_series, anomaly]
+
+  - id: GLD-TIM-004
+    name: YTD/MTD/QTD Accuracy
+    description: Period-to-date calculations are correct
+    category: time_series
+    severity: critical
+    sql_template: |
+      WITH calculated_ytd AS (
+        SELECT
+          {date_column},
+          {metric_column},
+          SUM({metric_column}) OVER (
+            PARTITION BY EXTRACT(YEAR FROM {date_column})
+            ORDER BY {date_column}
+          ) AS calculated_ytd
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT *
+      FROM calculated_ytd c
+      INNER JOIN `{project}.{dataset}.{table}` t
+        ON c.{date_column} = t.{date_column}
+      WHERE ABS(t.{ytd_column} - c.calculated_ytd) > {tolerance}
+      LIMIT 100
+    parameters:
+      date_column: report_date
+      metric_column: daily_revenue
+      ytd_column: ytd_revenue
+      tolerance: 0.01
+    enabled: false
+    tags: [time_series, ytd, critical]
+
+  - id: GLD-TIM-005
+    name: Rolling Average Validation
+    description: Rolling calculations are accurate
+    category: time_series
+    severity: high
+    sql_template: |
+      WITH calculated_rolling AS (
+        SELECT
+          {date_column},
+          AVG({metric_column}) OVER (
+            ORDER BY {date_column}
+            ROWS BETWEEN {window_size} - 1 PRECEDING AND CURRENT ROW
+          ) AS calculated_rolling_avg
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT
+        t.{date_column},
+        t.{rolling_avg_column} AS stored_rolling_avg,
+        c.calculated_rolling_avg
+      FROM `{project}.{dataset}.{table}` t
+      INNER JOIN calculated_rolling c ON t.{date_column} = c.{date_column}
+      WHERE ABS(t.{rolling_avg_column} - c.calculated_rolling_avg) > {tolerance}
+      LIMIT 100
+    parameters:
+      date_column: report_date
+      metric_column: daily_revenue
+      rolling_avg_column: rolling_7d_avg
+      window_size: 7
+      tolerance: 0.01
+    enabled: false
+    tags: [time_series, rolling]
+
+  - id: GLD-TIM-006
+    name: Gap Detection
+    description: No unexpected gaps in time series
+    category: time_series
+    severity: high
+    sql_template: |
+      WITH date_gaps AS (
+        SELECT
+          {date_column},
+          LAG({date_column}) OVER (ORDER BY {date_column}) AS prev_date,
+          DATE_DIFF({date_column}, LAG({date_column}) OVER (ORDER BY {date_column}), DAY) AS gap_days
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT
+        prev_date AS gap_start,
+        {date_column} AS gap_end,
+        gap_days
+      FROM date_gaps
+      WHERE gap_days > {max_gap_days}
+      LIMIT 100
+    parameters:
+      date_column: report_date
+      max_gap_days: 1
+    enabled: true
+    tags: [time_series, gaps]
+
+  # ============================================================================
+  # CROSS-LAYER RECONCILIATION (GLD-REC-*)
+  # ============================================================================
+
+  - id: GLD-REC-001
+    name: Bronze-to-Gold Row Lineage
+    description: Row counts reconcile across layers
+    category: reconciliation
+    severity: critical
+    sql_template: |
+      SELECT
+        (SELECT COUNT(*) FROM `{project}.{bronze_dataset}.{bronze_table}`) AS bronze_count,
+        (SELECT COUNT(*) FROM `{project}.{silver_dataset}.{silver_table}`) AS silver_count,
+        (SELECT SUM({gold_count_column}) FROM `{project}.{dataset}.{table}`) AS gold_count
+      FROM (SELECT 1)
+      HAVING ABS(bronze_count - gold_count) > bronze_count * {tolerance_pct} / 100
+    parameters:
+      bronze_dataset: bronze
+      bronze_table: raw_orders
+      silver_dataset: silver
+      silver_table: orders
+      gold_count_column: order_count
+      tolerance_pct: 5
+    enabled: false
+    tags: [reconciliation, lineage, critical]
+
+  - id: GLD-REC-002
+    name: Silver-to-Gold Metric Reconciliation
+    description: Metrics match between Silver and Gold
+    category: reconciliation
+    severity: critical
+    sql_template: |
+      WITH silver_metrics AS (
+        SELECT SUM({metric_column}) AS silver_total
+        FROM `{project}.{silver_dataset}.{silver_table}`
+      ),
+      gold_metrics AS (
+        SELECT SUM({metric_column}) AS gold_total
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT
+        silver_total,
+        gold_total,
+        ABS(silver_total - gold_total) AS difference,
+        ROUND(ABS(silver_total - gold_total) * 100.0 / NULLIF(silver_total, 0), 4) AS diff_pct
+      FROM silver_metrics, gold_metrics
+      WHERE ABS(silver_total - gold_total) > {tolerance}
+    parameters:
+      metric_column: revenue
       silver_dataset: silver
       silver_table: transactions
+      tolerance: 0.01
     enabled: true
-    tags: [aggregation, counts]
+    tags: [reconciliation, metrics, critical]
 
-  # Business Rule Compliance
-  - id: GLD-BIZ-001
-    name: Positive Revenue Check
-    description: Revenue metrics must be non-negative
-    category: business_rule
+  - id: GLD-REC-003
+    name: Source System Reconciliation
+    description: Totals match source system reports
+    category: reconciliation
     severity: critical
     sql_template: |
-      SELECT *
-      FROM `{project}.{dataset}.{table}`
-      WHERE {revenue_column} < 0
+      SELECT
+        g.{report_date_column},
+        g.{metric_column} AS gold_value,
+        s.{source_metric_column} AS source_value,
+        ABS(g.{metric_column} - s.{source_metric_column}) AS difference
+      FROM `{project}.{dataset}.{table}` g
+      INNER JOIN `{project}.{source_dataset}.{source_table}` s
+        ON g.{report_date_column} = s.{source_date_column}
+      WHERE ABS(g.{metric_column} - s.{source_metric_column}) > {tolerance}
       LIMIT 100
     parameters:
-      revenue_column: total_revenue
-    enabled: true
-    tags: [business, revenue]
+      report_date_column: report_date
+      metric_column: total_revenue
+      source_dataset: external
+      source_table: source_system_totals
+      source_date_column: date
+      source_metric_column: revenue
+      tolerance: 0.01
+    enabled: false
+    tags: [reconciliation, source, critical]
 
-  - id: GLD-BIZ-002
-    name: Complete Time Periods
-    description: All expected time periods are represented
-    category: business_rule
+  - id: GLD-REC-004
+    name: Cross-Domain Reconciliation
+    description: Related domains produce consistent totals
+    category: reconciliation
     severity: high
     sql_template: |
-      SELECT DISTINCT {date_column}
-      FROM `{project}.{dataset}.{table}`
-      WHERE {date_column} BETWEEN '{start_date}' AND '{end_date}'
-      ORDER BY {date_column}
+      WITH domain_a AS (
+        SELECT SUM({metric_column}) AS total FROM `{project}.{dataset}.{table}`
+      ),
+      domain_b AS (
+        SELECT SUM({related_metric_column}) AS total FROM `{project}.{related_dataset}.{related_table}`
+      )
+      SELECT
+        domain_a.total AS domain_a_total,
+        domain_b.total AS domain_b_total,
+        ABS(domain_a.total - domain_b.total) AS difference
+      FROM domain_a, domain_b
+      WHERE ABS(domain_a.total - domain_b.total) > {tolerance}
+    parameters:
+      metric_column: total_sales
+      related_dataset: gold
+      related_table: fact_finance
+      related_metric_column: recognized_revenue
+      tolerance: 0.01
+    enabled: false
+    tags: [reconciliation, cross_domain]
+
+  - id: GLD-REC-005
+    name: Historical Consistency
+    description: Historical data has not unexpectedly changed
+    category: reconciliation
+    severity: critical
+    sql_template: |
+      SELECT
+        c.{date_column},
+        c.{metric_column} AS current_value,
+        h.{metric_column} AS historical_value,
+        ABS(c.{metric_column} - h.{metric_column}) AS difference
+      FROM `{project}.{dataset}.{table}` c
+      INNER JOIN `{project}.{historical_dataset}.{historical_table}` h
+        ON c.{date_column} = h.{date_column}
+      WHERE c.{date_column} < DATE_SUB(CURRENT_DATE(), INTERVAL {immutable_days} DAY)
+        AND c.{metric_column} != h.{metric_column}
+      LIMIT 100
     parameters:
       date_column: report_date
-      start_date: "2024-01-01"
-      end_date: "2024-12-31"
-    enabled: true
-    tags: [business, completeness]
+      metric_column: daily_revenue
+      historical_dataset: archive
+      historical_table: gold_snapshot
+      immutable_days: 30
+    enabled: false
+    tags: [reconciliation, historical, critical]
 
-  - id: GLD-BIZ-003
-    name: KPI Threshold Check
-    description: Key metrics are within expected business ranges
-    category: business_rule
+  # ============================================================================
+  # DATA ENRICHMENT VALIDATION (GLD-ENR-*)
+  # ============================================================================
+
+  - id: GLD-ENR-001
+    name: Enrichment Completeness
+    description: Enriched fields populated where expected
+    category: enrichment
+    severity: high
+    sql_template: |
+      SELECT
+        ROUND(COUNTIF({enriched_column} IS NOT NULL) * 100.0 / COUNT(*), 2) AS enrichment_rate
+      FROM `{project}.{dataset}.{table}`
+      WHERE {base_column} IS NOT NULL
+      HAVING enrichment_rate < {min_enrichment_pct}
+    parameters:
+      base_column: address
+      enriched_column: lat_long
+      min_enrichment_pct: 95
+    enabled: false
+    tags: [enrichment, completeness]
+
+  - id: GLD-ENR-002
+    name: Geocoding Accuracy
+    description: Geocoded data matches address
+    category: enrichment
+    severity: medium
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {lat_column} IS NOT NULL
+        AND {lon_column} IS NOT NULL
+        AND (
+          {lat_column} < -90 OR {lat_column} > 90
+          OR {lon_column} < -180 OR {lon_column} > 180
+        )
+      LIMIT 100
+    parameters:
+      lat_column: latitude
+      lon_column: longitude
+    enabled: false
+    tags: [enrichment, geocoding]
+
+  - id: GLD-ENR-003
+    name: External Data Freshness
+    description: Enrichment data is current
+    category: enrichment
+    severity: high
+    sql_template: |
+      SELECT
+        MAX({enrichment_date_column}) AS latest_enrichment,
+        DATE_DIFF(CURRENT_DATE(), MAX({enrichment_date_column}), DAY) AS days_since_enrichment
+      FROM `{project}.{dataset}.{table}`
+      HAVING DATE_DIFF(CURRENT_DATE(), MAX({enrichment_date_column}), DAY) > {max_age_days}
+    parameters:
+      enrichment_date_column: enrichment_timestamp
+      max_age_days: 30
+    enabled: false
+    tags: [enrichment, freshness]
+
+  - id: GLD-ENR-004
+    name: Derived Attribute Accuracy
+    description: Derived/calculated attributes are correct
+    category: enrichment
     severity: high
     sql_template: |
       SELECT *
       FROM `{project}.{dataset}.{table}`
-      WHERE {metric_column} < {min_threshold} 
-         OR {metric_column} > {max_threshold}
+      WHERE {derived_column} IS NOT NULL
+        AND {derived_column} != ({derivation_formula})
       LIMIT 100
     parameters:
-      metric_column: conversion_rate
-      min_threshold: 0
-      max_threshold: 100
-    enabled: true
-    tags: [business, kpi]
+      derived_column: customer_lifetime_value
+      derivation_formula: "total_orders * avg_order_value * retention_rate"
+    enabled: false
+    tags: [enrichment, derived]
 
-  # Referential Integrity (for dimensions)
-  - id: GLD-REF-001
-    name: Dimension Key Validity
-    description: All foreign keys reference valid dimension records
-    category: referential
-    severity: critical
-    sql_template: |
-      SELECT f.*
-      FROM `{project}.{dataset}.{table}` f
-      LEFT JOIN `{project}.{dimension_dataset}.{dimension_table}` d
-        ON f.{fk_column} = d.{pk_column}
-      WHERE d.{pk_column} IS NULL
-        AND f.{fk_column} IS NOT NULL
-      LIMIT 100
-    parameters:
-      fk_column: customer_id
-      dimension_dataset: gold
-      dimension_table: dim_customers
-      pk_column: customer_id
-    enabled: true
-    tags: [referential, dimensions]
-
-  # Reporting Readiness
-  - id: GLD-RPT-001
-    name: No Null in Report Columns
-    description: Columns used in reports must not be null
-    category: reporting
+  - id: GLD-ENR-005
+    name: Scoring Model Validation
+    description: ML-derived scores within expected distribution
+    category: enrichment
     severity: high
     sql_template: |
       SELECT *
       FROM `{project}.{dataset}.{table}`
-      WHERE {column} IS NULL
+      WHERE {score_column} IS NOT NULL
+        AND ({score_column} < {min_score} OR {score_column} > {max_score})
       LIMIT 100
     parameters:
-      column: report_metric
-    enabled: true
-    tags: [reporting, nulls]
+      score_column: propensity_score
+      min_score: 0
+      max_score: 1
+    enabled: false
+    tags: [enrichment, ml_score]
 
-  - id: GLD-RPT-002
-    name: Data Freshness for Reporting
-    description: Data is fresh enough for reporting purposes
-    category: reporting
+  # ============================================================================
+  # CONSUMPTION READINESS (GLD-CON-*)
+  # ============================================================================
+
+  - id: GLD-CON-001
+    name: Dashboard Metric Accuracy
+    description: Metrics match dashboard requirements
+    category: consumption
     severity: critical
     sql_template: |
-      SELECT 
-        MAX({date_column}) as latest_date,
-        DATE_DIFF(CURRENT_DATE(), MAX({date_column}), DAY) as days_stale
+      SELECT *
       FROM `{project}.{dataset}.{table}`
+      WHERE {required_metric} IS NULL
+      LIMIT 100
     parameters:
+      required_metric: total_revenue
+    enabled: true
+    tags: [consumption, dashboard, critical]
+
+  - id: GLD-CON-002
+    name: Report Totals Validation
+    description: Totals match expected report outputs
+    category: consumption
+    severity: critical
+    sql_template: |
+      SELECT
+        {report_group_column},
+        SUM({metric_column}) AS calculated_total,
+        {expected_total_column}
+      FROM `{project}.{dataset}.{table}`
+      GROUP BY {report_group_column}, {expected_total_column}
+      HAVING ABS(SUM({metric_column}) - {expected_total_column}) > {tolerance}
+      LIMIT 100
+    parameters:
+      report_group_column: report_period
+      metric_column: line_total
+      expected_total_column: report_total
+      tolerance: 0.01
+    enabled: false
+    tags: [consumption, report, critical]
+
+  - id: GLD-CON-003
+    name: API Response Validation
+    description: Data meets API contract requirements
+    category: consumption
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE {api_required_field_1} IS NULL
+         OR {api_required_field_2} IS NULL
+      LIMIT 100
+    parameters:
+      api_required_field_1: id
+      api_required_field_2: name
+    enabled: false
+    tags: [consumption, api]
+
+  - id: GLD-CON-004
+    name: Export Format Compliance
+    description: Data exports in required formats
+    category: consumption
+    severity: high
+    sql_template: |
+      SELECT *
+      FROM `{project}.{dataset}.{table}`
+      WHERE LENGTH(CAST({export_column} AS STRING)) > {max_length}
+      LIMIT 100
+    parameters:
+      export_column: description
+      max_length: 4000
+    enabled: false
+    tags: [consumption, export]
+
+  - id: GLD-CON-005
+    name: BI Tool Compatibility
+    description: Data optimized for BI tool consumption
+    category: consumption
+    severity: medium
+    sql_template: |
+      SELECT column_name, data_type
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS`
+      WHERE table_name = '{table}'
+        AND data_type IN ('GEOGRAPHY', 'BIGNUMERIC', 'INTERVAL')
+    parameters: {}
+    enabled: false
+    tags: [consumption, bi]
+
+  # ============================================================================
+  # STATISTICAL VALIDATION (GLD-STA-*)
+  # ============================================================================
+
+  - id: GLD-STA-001
+    name: Distribution Validation
+    description: Data distribution matches expected pattern
+    category: statistical
+    severity: medium
+    sql_template: |
+      WITH stats AS (
+        SELECT
+          AVG({metric_column}) AS mean,
+          STDDEV({metric_column}) AS stddev,
+          MIN({metric_column}) AS min_val,
+          MAX({metric_column}) AS max_val
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT *
+      FROM stats
+      WHERE stddev > mean * {max_cv}
+    parameters:
+      metric_column: order_value
+      max_cv: 2
+    enabled: false
+    tags: [statistical, distribution]
+
+  - id: GLD-STA-002
+    name: Outlier Detection
+    description: Statistical outliers flagged appropriately
+    category: statistical
+    severity: high
+    sql_template: |
+      WITH stats AS (
+        SELECT
+          AVG({metric_column}) AS mean,
+          STDDEV({metric_column}) AS stddev
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT t.*
+      FROM `{project}.{dataset}.{table}` t
+      CROSS JOIN stats s
+      WHERE ABS(t.{metric_column} - s.mean) > {num_stddev} * s.stddev
+      LIMIT 100
+    parameters:
+      metric_column: transaction_amount
+      num_stddev: 3
+    enabled: false
+    tags: [statistical, outlier]
+
+  - id: GLD-STA-003
+    name: Variance Threshold
+    description: Variance within acceptable limits
+    category: statistical
+    severity: high
+    sql_template: |
+      SELECT
+        VARIANCE({metric_column}) AS variance,
+        STDDEV({metric_column}) AS stddev
+      FROM `{project}.{dataset}.{table}`
+      HAVING VARIANCE({metric_column}) > {max_variance}
+    parameters:
+      metric_column: daily_revenue
+      max_variance: 1000000000
+    enabled: false
+    tags: [statistical, variance]
+
+  - id: GLD-STA-004
+    name: Standard Deviation Check
+    description: Values within N standard deviations
+    category: statistical
+    severity: medium
+    sql_template: |
+      WITH stats AS (
+        SELECT
+          AVG({metric_column}) AS mean,
+          STDDEV({metric_column}) AS stddev
+        FROM `{project}.{dataset}.{table}`
+      )
+      SELECT
+        COUNTIF(ABS(t.{metric_column} - s.mean) > {num_stddev} * s.stddev) AS outlier_count,
+        COUNT(*) AS total_count,
+        ROUND(COUNTIF(ABS(t.{metric_column} - s.mean) > {num_stddev} * s.stddev) * 100.0 / COUNT(*), 2) AS outlier_pct
+      FROM `{project}.{dataset}.{table}` t
+      CROSS JOIN stats s
+      HAVING outlier_pct > {max_outlier_pct}
+    parameters:
+      metric_column: amount
+      num_stddev: 3
+      max_outlier_pct: 1
+    enabled: false
+    tags: [statistical, stddev]
+
+  - id: GLD-STA-005
+    name: Data Drift Detection
+    description: Statistical properties have not drifted
+    category: statistical
+    severity: high
+    sql_template: |
+      WITH current_stats AS (
+        SELECT
+          AVG({metric_column}) AS current_mean,
+          STDDEV({metric_column}) AS current_stddev
+        FROM `{project}.{dataset}.{table}`
+        WHERE {date_column} >= DATE_SUB(CURRENT_DATE(), INTERVAL {current_window_days} DAY)
+      ),
+      historical_stats AS (
+        SELECT
+          AVG({metric_column}) AS hist_mean,
+          STDDEV({metric_column}) AS hist_stddev
+        FROM `{project}.{dataset}.{table}`
+        WHERE {date_column} < DATE_SUB(CURRENT_DATE(), INTERVAL {current_window_days} DAY)
+          AND {date_column} >= DATE_SUB(CURRENT_DATE(), INTERVAL {historical_window_days} DAY)
+      )
+      SELECT
+        current_mean,
+        hist_mean,
+        ABS(current_mean - hist_mean) AS mean_drift,
+        ROUND(ABS(current_mean - hist_mean) * 100.0 / NULLIF(hist_mean, 0), 2) AS mean_drift_pct
+      FROM current_stats, historical_stats
+      WHERE ABS(current_mean - hist_mean) * 100.0 / NULLIF(hist_mean, 0) > {max_drift_pct}
+    parameters:
+      metric_column: avg_order_value
       date_column: report_date
-    threshold: 2
-    threshold_operator: "<="
-    enabled: true
-    tags: [reporting, freshness]
+      current_window_days: 7
+      historical_window_days: 90
+      max_drift_pct: 20
+    enabled: false
+    tags: [statistical, drift]
+
+  # ============================================================================
+  # PERFORMANCE & OPTIMIZATION VALIDATION (GLD-PRF-*)
+  # ============================================================================
+
+  - id: GLD-PRF-001
+    name: Partition Pruning Efficiency
+    description: Queries utilize partition pruning
+    category: performance
+    severity: medium
+    sql_template: |
+      SELECT
+        partition_id,
+        total_rows,
+        total_logical_bytes / (1024 * 1024) AS size_mb
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.PARTITIONS`
+      WHERE table_name = '{table}'
+      ORDER BY total_rows DESC
+      LIMIT 10
+    parameters: {}
+    enabled: false
+    tags: [performance, partitioning]
+
+  - id: GLD-PRF-002
+    name: Clustering Effectiveness
+    description: Clustering keys optimize query patterns
+    category: performance
+    severity: medium
+    sql_template: |
+      SELECT
+        table_name,
+        clustering_ordinal_position,
+        column_name
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMNS`
+      WHERE table_name = '{table}'
+        AND clustering_ordinal_position IS NOT NULL
+      ORDER BY clustering_ordinal_position
+    parameters: {}
+    enabled: false
+    tags: [performance, clustering]
+
+  - id: GLD-PRF-003
+    name: Materialized View Freshness
+    description: MVs are up-to-date
+    category: performance
+    severity: high
+    sql_template: |
+      SELECT
+        table_name,
+        last_modified_time,
+        TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), last_modified_time, HOUR) AS hours_stale
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.TABLES`
+      WHERE table_type = 'MATERIALIZED VIEW'
+        AND TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), last_modified_time, HOUR) > {max_stale_hours}
+    parameters:
+      max_stale_hours: 24
+    enabled: false
+    tags: [performance, mv]
+
+  - id: GLD-PRF-004
+    name: Table Size Reasonableness
+    description: Table sizes within expected growth
+    category: performance
+    severity: medium
+    sql_template: |
+      SELECT
+        total_rows,
+        total_logical_bytes / (1024 * 1024 * 1024) AS size_gb
+      FROM `{project}.{dataset}.INFORMATION_SCHEMA.TABLE_STORAGE`
+      WHERE table_name = '{table}'
+        AND total_logical_bytes / (1024 * 1024 * 1024) > {max_size_gb}
+    parameters:
+      max_size_gb: 100
+    enabled: false
+    tags: [performance, size]
